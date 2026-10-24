@@ -16,6 +16,33 @@ from workers.supabase_client import (
 from workers.trade_map import deals_to_cashflows, deals_to_trades
 
 LOGIN_FAILED_MSG = "Login failed — check broker server, MetaTrader login, and investor password"
+# The bridge's own terminal failed (IPC, launch, companion EA) — not the user's credentials.
+TERMINAL_ERROR_MSG = (
+    "Our sync server couldn't start MetaTrader — this isn't a problem with your login. "
+    "It will retry automatically"
+)
+TERMINAL_VERIFY_ERROR_MSG = (
+    "Our sync server couldn't start MetaTrader — this isn't a problem with your login. "
+    "Please try again in a minute"
+)
+TERMINAL_ERROR_CODE = "terminal_error"
+
+# MetaTrader5 Python IPC failures (send/receive/init/connect/timeout).
+_MT5_IPC_ERROR_CODES = range(-10005, -10000)
+# MT4 adapter / generic terminal problems on the bridge host.
+_TERMINAL_ERROR_HINTS = (
+    "ipc",
+    "terminal path",
+    "cannot write",
+    "cannot create",
+    "did not respond",
+    "failed to start",
+    "failed to schedule",
+    "failed to run",
+    "interactive launch",
+    "not initialized",
+    "logged into",
+)
 
 # Re-pull a little before the last successful sync in case a deal settled
 # late or a prior sync was cut short, without re-walking the full history.
@@ -97,6 +124,33 @@ def _mt5_error_detail(mt5) -> str:
     return f" ({desc})"
 
 
+def is_terminal_failure(mt5) -> bool:
+    """True when a failed login was the bridge terminal's fault, not the credentials."""
+    last_error = getattr(mt5, "last_error", None)
+    if not callable(last_error):
+        return False
+    try:
+        code, desc = last_error()
+    except Exception:
+        return False
+    try:
+        if int(code) in _MT5_IPC_ERROR_CODES:
+            return True
+    except (TypeError, ValueError):
+        pass
+    text = str(desc or "").lower()
+    return any(hint in text for hint in _TERMINAL_ERROR_HINTS)
+
+
+def _login_failure(mt5, *, verify: bool = False) -> tuple[str, str | None]:
+    """(user-facing message, error_code) for a failed terminal login."""
+    detail = _mt5_error_detail(mt5)
+    if is_terminal_failure(mt5):
+        base = TERMINAL_VERIFY_ERROR_MSG if verify else TERMINAL_ERROR_MSG
+        return base + detail, TERMINAL_ERROR_CODE
+    return LOGIN_FAILED_MSG + detail, None
+
+
 def _shutdown_terminal(mt5, *, keep_alive: bool) -> None:
     try:
         shutdown = getattr(mt5, "shutdown", None)
@@ -138,6 +192,7 @@ def run_verify_job(
     job_id = job["job_id"]
     lock = None
     login_ok = False
+    failure = ("", None)
     try:
         lock = RedisLock(
             redis_client,
@@ -168,7 +223,8 @@ def run_verify_job(
                     timeout_ms=init_timeout_ms,
                 )
             )
-            error_detail = "" if login_ok else _mt5_error_detail(mt5)
+            if not login_ok:
+                failure = _login_failure(mt5, verify=True)
         finally:
             _shutdown_terminal(mt5, keep_alive=keep_alive and login_ok)
             lock.release()
@@ -183,14 +239,17 @@ def run_verify_job(
             )
             return {"ok": True}
 
-        msg = LOGIN_FAILED_MSG + error_detail
+        msg, error_code = failure
         set_job_result(
             redis_client,
             queue_key,
             job_id,
             _verify_result(job, ok=False, error=msg),
         )
-        return {"ok": False, "error": msg}
+        out = {"ok": False, "error": msg}
+        if error_code:
+            out["error_code"] = error_code
+        return out
     except Exception as exc:
         msg = "Could not verify right now — bridge busy or unreachable. Try again."
         try:
@@ -208,7 +267,14 @@ def run_verify_job(
             lock.release()
 
 
-def _sync_result(job, *, ok: bool, error: str | None = None, count: int | None = None) -> dict:
+def _sync_result(
+    job,
+    *,
+    ok: bool,
+    error: str | None = None,
+    count: int | None = None,
+    error_code: str | None = None,
+) -> dict:
     payload = {
         "status": "done",
         "ok": ok,
@@ -216,6 +282,8 @@ def _sync_result(job, *, ok: bool, error: str | None = None, count: int | None =
     }
     if error:
         payload["error"] = error
+    if error_code:
+        payload["error_code"] = error_code
     if count is not None:
         payload["count"] = count
     return payload
@@ -246,7 +314,7 @@ def run_sync_job(
     login_ok = False
     sync_kind = "unknown"
     cashflow_backfill = False
-    error_detail = ""
+    failure = ("", None)
 
     def _store(result: dict) -> dict:
         if redis_client is not None and job_id:
@@ -299,6 +367,17 @@ def run_sync_job(
                 wait_seconds=lock_wait_seconds,
             )
             if not lock.acquire():
+                # The worker requeues this job — show it as waiting, not "connecting".
+                try:
+                    set_sync_stage(
+                        http,
+                        supabase_url=supabase_url,
+                        service_key=service_key,
+                        trading_account_id=trading_account_id,
+                        stage="queued",
+                    )
+                except Exception:
+                    pass
                 return _store(_sync_result(job, ok=False, error="mt5_lock_timeout"))
 
         # Hold the lock only for terminal I/O so another worker can write to DB
@@ -313,7 +392,8 @@ def run_sync_job(
                     timeout_ms=init_timeout_ms,
                 )
             )
-            error_detail = "" if login_ok else _mt5_error_detail(mt5)
+            if not login_ok:
+                failure = _login_failure(mt5)
             if login_ok:
                 try:
                     set_sync_stage(
@@ -336,7 +416,7 @@ def run_sync_job(
                 lock = None
 
         if not login_ok:
-            msg = LOGIN_FAILED_MSG + error_detail
+            msg, error_code = failure
             record_sync_error(
                 http,
                 supabase_url=supabase_url,
@@ -344,7 +424,7 @@ def run_sync_job(
                 trading_account_id=trading_account_id,
                 error=msg,
             )
-            return _store(_sync_result(job, ok=False, error=msg))
+            return _store(_sync_result(job, ok=False, error=msg, error_code=error_code))
 
         trades = deals_to_trades(deals or [])
         cashflows = deals_to_cashflows(deals or [])

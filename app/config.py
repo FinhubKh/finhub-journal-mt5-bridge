@@ -53,6 +53,19 @@ class Settings(BaseSettings):
     worker_heartbeat_key: str = "finhubkh:mt5:worker_heartbeat"
     worker_heartbeat_ttl_seconds: int = 60
     processing_stale_seconds: int = 600
+    # Background auto-sync (run by the supervisor). Accounts older than the interval
+    # are queued behind user-initiated jobs, a few per tick.
+    auto_sync_enabled: bool = True
+    auto_sync_interval_minutes: int = 180
+    auto_sync_tick_seconds: int = 300
+    auto_sync_batch_size: int = 6
+    # Skip a tick while this many jobs are already waiting.
+    auto_sync_max_backlog: int = 8
+    # After a failed sync, wait before retrying in the background.
+    auto_sync_error_backoff_minutes: int = 1440
+    auto_sync_terminal_error_backoff_minutes: int = 60
+    # Clear sync_stage left behind by a crashed/interrupted job.
+    stale_sync_stage_minutes: int = 60
 
 
 def get_settings() -> Settings:

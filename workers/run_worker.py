@@ -8,7 +8,7 @@ from jobqueue.redis_client import make_redis
 from jobqueue.redis_queue import ack_job, claim_job, enqueue_job, recover_stale_processing
 from workers.credentials import CredentialsError, resolve_job_credentials
 from workers.logging_setup import get_logger
-from workers.mt5_worker import run_sync_job, run_verify_job
+from workers.mt5_worker import TERMINAL_ERROR_CODE, run_sync_job, run_verify_job
 from workers.supabase_client import record_sync_error
 from workers.terminal_lock import lock_key_for_terminal
 from workers.terminal_map import pick_terminal_path
@@ -275,6 +275,24 @@ def main() -> None:
                         "platform": platform,
                     }
                     enqueue_job(client, settings.redis_queue_key, safe)
+                elif (
+                    result.get("error_code") == TERMINAL_ERROR_CODE
+                    and job_type != "verify"
+                    and should_requeue(job)
+                ):
+                    # Bridge-side failure (IPC / launch), not credentials — the terminal was
+                    # force-shut above, so one fresh attempt usually succeeds.
+                    log.warning("Terminal error, retrying once account=%s platform=%s", account_id, platform)
+                    time.sleep(2)
+                    retry = mark_requeue(
+                        {
+                            "trading_account_id": job["trading_account_id"],
+                            "job_type": job_type,
+                            "attempt": job.get("attempt"),
+                            "platform": platform,
+                        }
+                    )
+                    enqueue_job(client, settings.redis_queue_key, retry)
             except Exception:
                 log.exception("Unhandled error processing %s job account=%s", job_type, account_id)
                 if should_requeue(job):

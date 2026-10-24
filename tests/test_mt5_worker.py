@@ -725,3 +725,117 @@ def test_verify_job_surfaces_mt5_error_reason():
     stored = get_job_result(redis_client, "q", "verify-3")
     assert "IPC timeout" in stored["error"]
     assert mt5.seen_timeout_ms == 9000
+
+
+def _capture_credentials_patches():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        if request.url.path.endswith("/investor_credentials"):
+            if request.method == "PATCH":
+                seen.append(json.loads(request.content.decode()))
+                return httpx.Response(204)
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    return seen, httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_sync_ipc_timeout_is_terminal_error_not_login_error():
+    seen, client = _capture_credentials_patches()
+    result = run_sync_job(
+        job={"trading_account_id": "a1", "login": "1", "password": "p", "server": "S"},
+        mt5=FakeMt5(fail_login=True, error=(-10005, "IPC timeout")),
+        http=client,
+        supabase_url="https://example.supabase.co",
+        service_key="svc",
+        terminal_path="C:/mt5/terminal64.exe",
+        lookback_days=90,
+        redis_client=FakeLockRedis(),
+        lock_wait_seconds=1,
+    )
+    assert result["ok"] is False
+    assert result["error_code"] == "terminal_error"
+    error = seen[-1]["last_sync_error"]
+    assert "isn't a problem with your login" in error
+    assert "investor password" not in error
+    assert "IPC timeout" in error
+
+
+def test_sync_mt4_companion_ea_missing_is_terminal_error():
+    seen, client = _capture_credentials_patches()
+    result = run_sync_job(
+        job={"trading_account_id": "a1", "login": "1", "password": "p", "server": "S", "platform": "mt4"},
+        mt5=FakeMt5(fail_login=True, error=(-1, "MT4 companion EA did not respond (is the EA attached?)")),
+        http=client,
+        supabase_url="https://example.supabase.co",
+        service_key="svc",
+        terminal_path="C:/mt4/terminal.exe",
+        lookback_days=90,
+        redis_client=FakeLockRedis(),
+        lock_wait_seconds=1,
+    )
+    assert result["error_code"] == "terminal_error"
+
+
+def test_sync_authorization_failed_stays_login_error():
+    seen, client = _capture_credentials_patches()
+    result = run_sync_job(
+        job={"trading_account_id": "a1", "login": "1", "password": "bad", "server": "S"},
+        mt5=FakeMt5(fail_login=True, error=(-6, "Terminal: Authorization failed")),
+        http=client,
+        supabase_url="https://example.supabase.co",
+        service_key="svc",
+        terminal_path="C:/mt5/terminal64.exe",
+        lookback_days=90,
+        redis_client=FakeLockRedis(),
+        lock_wait_seconds=1,
+    )
+    assert "error_code" not in result
+    assert "investor password" in seen[-1]["last_sync_error"]
+
+
+def test_lock_timeout_resets_stage_to_queued():
+    seen, client = _capture_credentials_patches()
+    result = run_sync_job(
+        job={"trading_account_id": "a1", "login": "1", "password": "p", "server": "S"},
+        mt5=FakeMt5(),
+        http=client,
+        supabase_url="https://example.supabase.co",
+        service_key="svc",
+        terminal_path="C:/mt5/terminal64.exe",
+        lookback_days=90,
+        redis_client=FakeLockRedis(hold=True),
+        lock_wait_seconds=0,
+        lock_ttl_seconds=1,
+    )
+    assert result["error"] == "mt5_lock_timeout"
+    stages = [p.get("sync_stage") for p in seen if "sync_stage" in p]
+    assert stages[0] == "connecting"
+    assert stages[-1] == "queued"
+
+
+def test_verify_ipc_timeout_reports_terminal_error():
+    redis_client = FakeResultRedis()
+    result = run_verify_job(
+        job={
+            "job_id": "verify-9",
+            "job_type": "verify",
+            "trading_account_id": "a1",
+            "login": "1",
+            "password": "p",
+            "server": "S",
+        },
+        mt5=FakeMt5(fail_login=True, error=(-10005, "IPC timeout")),
+        redis_client=redis_client,
+        terminal_path="C:/mt5/terminal64.exe",
+        queue_key="q",
+        lock_key="lock",
+        lock_wait_seconds=1,
+    )
+    assert result["error_code"] == "terminal_error"
+    stored = get_job_result(redis_client, "q", "verify-9")
+    assert "try again in a minute" in stored["error"]
+    assert "investor password" not in stored["error"]
