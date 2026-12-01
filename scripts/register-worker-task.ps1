@@ -11,7 +11,7 @@ $Python = Join-Path $Root ".venv\Scripts\python.exe"
 $TaskName = "FinhubkhMt5Worker"
 
 if (-not (Test-Path $Python)) {
-    throw "Missing $Python — run .\scripts\start-bridge.ps1 once first."
+    throw "Missing $Python - run .\scripts\start-bridge.ps1 once first."
 }
 
 $action = New-ScheduledTaskAction -Execute $Python -Argument "-m workers.supervisor" -WorkingDirectory $Root

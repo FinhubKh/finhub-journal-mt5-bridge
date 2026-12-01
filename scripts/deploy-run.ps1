@@ -49,12 +49,20 @@ if (Test-Path $keyPath) {
 Log "STEP extract-staging"
 if (Test-Path $staging) {
   Log "Removing old staging"
-  Remove-Item $staging -Recurse -Force
+  # cmd rd handles macOS AppleDouble junk (._*) that Remove-Item chokes on.
+  cmd /c "attrib -r -s -h `"$staging\*.*`" /s /d >nul 2>nul & rd /s /q `"$staging`""
+  if (Test-Path $staging) {
+    Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if (Test-Path $staging) { throw "Could not remove old staging $staging" }
 }
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 Log "Extracting tarball"
 & tar.exe -xf $tarball -C $staging
 if ($LASTEXITCODE -ne 0) { throw "tar extract failed code=$LASTEXITCODE" }
+# Drop any AppleDouble resource forks that slipped into the tarball.
+Get-ChildItem $staging -Recurse -Force -Filter "._*" -ErrorAction SilentlyContinue |
+  Remove-Item -Force -ErrorAction SilentlyContinue
 Log "Extract complete"
 
 Log "STEP deploy-remote"

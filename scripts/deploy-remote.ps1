@@ -30,7 +30,8 @@ if (Test-Path $Staging) {
   Log "Syncing staged files into $Root"
   $exclude = @(".env", ".venv", "logs", ".git", "__pycache__", ".pytest_cache")
   Get-ChildItem $Staging -Force | ForEach-Object {
-    if ($exclude -contains $_.Name) {
+    # Skip macOS AppleDouble / resource-fork junk (._*) from local Tailscale deploys.
+    if ($exclude -contains $_.Name -or $_.Name -like "._*") {
       Log ("Skip {0}" -f $_.Name)
       return
     }
