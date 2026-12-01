@@ -260,11 +260,27 @@ def _kill_terminals_for_path(terminal_path: str) -> None:
         pass
 
 
+def _terminal_pids(terminal_path: str) -> list[int]:
+    try:
+        from workers.mt5_pipe_client import Mt5PipeClient
+
+        client = Mt5PipeClient()
+        client._path = terminal_path
+        return client._pids_for_terminal_path(terminal_path) or []
+    except Exception:
+        return []
+
+
 def _recent_journal_hint(terminal_dir: Path, *, not_before: float | None = None) -> str:
     logs = terminal_dir / "logs"
     if not logs.exists():
         return ""
-    files = sorted(logs.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    # Only dated terminal journals (YYYYMMDD.log) — skip metaeditor.log (false "Experts" hits).
+    files = sorted(
+        [p for p in logs.glob("*.log") if p.name[:8].isdigit()],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
     for log in files[:2]:
         try:
             if not_before is not None and log.stat().st_mtime < not_before - 5:
@@ -275,8 +291,18 @@ def _recent_journal_hint(terminal_dir: Path, *, not_before: float | None = None)
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         for ln in reversed(lines[-120:]):
             low = ln.lower()
-            if "tester" in low or "account is not specified" in low or "expert" in low or "symbol" in low:
-                # Drop journal prefixes like "PD  2  18:13:21.268  Tester  ..."
+            if any(
+                key in low
+                for key in (
+                    "tester",
+                    "account is not specified",
+                    "symbol",
+                    "automatic testing",
+                    "successfully finished",
+                    "didn't start",
+                    "did not start",
+                )
+            ):
                 parts = ln.split("\t")
                 return (parts[-1] if parts else ln)[:220]
     return ""
@@ -304,14 +330,18 @@ def _launch_tester_interactive(terminal: Path, cfg_ini: Path, timeout_s: int = 9
     """
     task = f"FinhubkhTester-{os.getpid()}-{int(time.time())}"
     wrapper = Path(os.environ.get("TEMP", r"C:\finhubkh\tmp")) / f"{task}.ps1"
+    term_s = str(terminal).replace("'", "''")
+    cfg_s = str(cfg_ini).replace("'", "''")
+    cwd_s = str(terminal.parent).replace("'", "''")
     # -Wait so the scheduled task stays running until MT5 exits (ShutdownTerminal=1).
     script = (
-        f"Set-Location -LiteralPath '{terminal.parent}'\r\n"
-        f"$p = Start-Process -FilePath '{terminal}' "
-        f"-ArgumentList '/portable','/config:{cfg_ini}' "
-        f"-WorkingDirectory '{terminal.parent}' -PassThru -Wait\r\n"
-        f"exit $p.ExitCode\r\n"
+        f"Set-Location -LiteralPath '{cwd_s}'\r\n"
+        f"$p = Start-Process -FilePath '{term_s}' "
+        f"-ArgumentList @('/portable','/config:{cfg_s}') "
+        f"-WorkingDirectory '{cwd_s}' -PassThru -Wait\r\n"
+        f"if ($null -eq $p.ExitCode) {{ exit 0 }} else {{ exit $p.ExitCode }}\r\n"
     )
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
     wrapper.write_text(script, encoding="ascii", errors="replace")
     try:
         create = subprocess.run(
@@ -321,11 +351,11 @@ def _launch_tester_interactive(terminal: Path, cfg_ini: Path, timeout_s: int = 9
                 "/TN",
                 task,
                 "/TR",
-                f"powershell.exe -NoProfile -ExecutionPolicy Bypass -File {wrapper}",
+                f"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{wrapper}\"",
                 "/SC",
                 "ONCE",
                 "/ST",
-                "00:00",
+                "23:59",
                 "/RL",
                 "LIMITED",
                 "/F",
@@ -354,31 +384,26 @@ def _launch_tester_interactive(terminal: Path, cfg_ini: Path, timeout_s: int = 9
                 + ((run.stderr or run.stdout or "")[:240])
             )
 
+        # 1) Wait until terminal actually appears (avoid treating "not started yet" as done).
+        appear_deadline = time.time() + 60
+        seen = False
+        while time.time() < appear_deadline:
+            if _terminal_pids(str(terminal)):
+                seen = True
+                break
+            time.sleep(1)
+        if not seen:
+            raise RuntimeError(
+                "Interactive tester task did not start terminal64 — is a user logged on to the desktop?"
+            )
+
+        # 2) Wait until that terminal exits (ShutdownTerminal=1).
         deadline = time.time() + timeout_s
-        # Wait until no terminal64 for this portable remains, or timeout.
         while time.time() < deadline:
             time.sleep(2)
-            try:
-                from workers.mt5_pipe_client import Mt5PipeClient
-
-                client = Mt5PipeClient()
-                client._path = str(terminal)
-                if not client._pids_for_terminal_path(str(terminal)):
-                    # Task may still be winding down briefly
-                    time.sleep(1)
-                    return 0
-            except Exception:
-                # Fallback: query task status
-                q = subprocess.run(
-                    ["schtasks", "/Query", "/TN", task, "/FO", "LIST", "/V"],
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                    check=False,
-                )
-                out = (q.stdout or "").lower()
-                if "running" not in out and "status:" in out:
-                    return 0
+            if not _terminal_pids(str(terminal)):
+                time.sleep(1.5)
+                return 0
         _kill_terminals_for_path(str(terminal))
         raise RuntimeError("Strategy Tester process did not exit in time")
     finally:
@@ -580,18 +605,22 @@ def run_backtest_job(
             # Must run on the interactive desktop or MT5 skips writing the HTML report.
             try:
                 rc = _launch_tester_interactive(term, cfg_ini, timeout_s=900)
-            except Exception:
-                # Fallback for hosts without schtasks /IT (still better than nothing).
-                proc = subprocess.Popen(
-                    [str(term), "/portable", f"/config:{cfg_ini}"],
-                    cwd=str(term.parent),
-                )
-                try:
-                    proc.wait(timeout=900)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    raise RuntimeError("Strategy Tester process did not exit in time") from None
-                rc = proc.returncode if proc.returncode is not None else 0
+            except Exception as exc:
+                msg = str(exc)
+                # Only fall back when Scheduled Tasks itself is unavailable.
+                if "Could not create interactive tester task" in msg or "Could not start interactive tester task" in msg:
+                    proc = subprocess.Popen(
+                        [str(term), "/portable", f"/config:{cfg_ini}"],
+                        cwd=str(term.parent),
+                    )
+                    try:
+                        proc.wait(timeout=900)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        raise RuntimeError("Strategy Tester process did not exit in time") from None
+                    rc = proc.returncode if proc.returncode is not None else 0
+                else:
+                    raise
 
             if rc not in (0, None):
                 hint = _recent_journal_hint(term.parent, not_before=started_at)
