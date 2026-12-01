@@ -260,20 +260,22 @@ def _kill_terminals_for_path(terminal_path: str) -> None:
         pass
 
 
-def _recent_journal_hint(terminal_dir: Path) -> str:
+def _recent_journal_hint(terminal_dir: Path, *, not_before: float | None = None) -> str:
     logs = terminal_dir / "logs"
     if not logs.exists():
         return ""
     files = sorted(logs.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
     for log in files[:2]:
         try:
+            if not_before is not None and log.stat().st_mtime < not_before - 5:
+                continue
             text = log.read_text(encoding="utf-16", errors="ignore")
         except OSError:
             continue
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        for ln in reversed(lines[-80:]):
+        for ln in reversed(lines[-120:]):
             low = ln.lower()
-            if "tester" in low or "account is not specified" in low or "expert" in low:
+            if "tester" in low or "account is not specified" in low or "expert" in low or "symbol" in low:
                 # Drop journal prefixes like "PD  2  18:13:21.268  Tester  ..."
                 parts = ln.split("\t")
                 return (parts[-1] if parts else ln)[:220]
@@ -290,6 +292,107 @@ def _wait_for_report(candidates: list[Path], timeout_s: int = 900) -> Path:
                 return p
         time.sleep(2)
     raise RuntimeError("Strategy Tester timed out — no HTML report produced")
+
+
+def _launch_tester_interactive(terminal: Path, cfg_ini: Path, timeout_s: int = 900) -> int:
+    """
+    Start terminal64 via an interactive one-shot Scheduled Task.
+
+    HTML Strategy Tester reports are only written when the process has a real
+    interactive desktop. Workers restarted over SSH often lack that, so a plain
+    subprocess.Popen finishes the test but never emits .htm.
+    """
+    task = f"FinhubkhTester-{os.getpid()}-{int(time.time())}"
+    wrapper = Path(os.environ.get("TEMP", r"C:\finhubkh\tmp")) / f"{task}.ps1"
+    # -Wait so the scheduled task stays running until MT5 exits (ShutdownTerminal=1).
+    script = (
+        f"Set-Location -LiteralPath '{terminal.parent}'\r\n"
+        f"$p = Start-Process -FilePath '{terminal}' "
+        f"-ArgumentList '/portable','/config:{cfg_ini}' "
+        f"-WorkingDirectory '{terminal.parent}' -PassThru -Wait\r\n"
+        f"exit $p.ExitCode\r\n"
+    )
+    wrapper.write_text(script, encoding="ascii", errors="replace")
+    try:
+        create = subprocess.run(
+            [
+                "schtasks",
+                "/Create",
+                "/TN",
+                task,
+                "/TR",
+                f"powershell.exe -NoProfile -ExecutionPolicy Bypass -File {wrapper}",
+                "/SC",
+                "ONCE",
+                "/ST",
+                "00:00",
+                "/RL",
+                "LIMITED",
+                "/F",
+                "/IT",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if create.returncode != 0:
+            raise RuntimeError(
+                "Could not create interactive tester task: "
+                + ((create.stderr or create.stdout or "")[:240])
+            )
+        run = subprocess.run(
+            ["schtasks", "/Run", "/TN", task],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if run.returncode != 0:
+            raise RuntimeError(
+                "Could not start interactive tester task: "
+                + ((run.stderr or run.stdout or "")[:240])
+            )
+
+        deadline = time.time() + timeout_s
+        # Wait until no terminal64 for this portable remains, or timeout.
+        while time.time() < deadline:
+            time.sleep(2)
+            try:
+                from workers.mt5_pipe_client import Mt5PipeClient
+
+                client = Mt5PipeClient()
+                client._path = str(terminal)
+                if not client._pids_for_terminal_path(str(terminal)):
+                    # Task may still be winding down briefly
+                    time.sleep(1)
+                    return 0
+            except Exception:
+                # Fallback: query task status
+                q = subprocess.run(
+                    ["schtasks", "/Query", "/TN", task, "/FO", "LIST", "/V"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                out = (q.stdout or "").lower()
+                if "running" not in out and "status:" in out:
+                    return 0
+        _kill_terminals_for_path(str(terminal))
+        raise RuntimeError("Strategy Tester process did not exit in time")
+    finally:
+        subprocess.run(
+            ["schtasks", "/Delete", "/TN", task, "/F"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        try:
+            wrapper.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _patch_backtest(
@@ -473,18 +576,27 @@ def run_backtest_job(
         def _run():
             # Existing sync login terminals ignore a second /config launch — kill this portable first.
             _kill_terminals_for_path(str(term))
-            args = [str(term), "/portable", f"/config:{cfg_ini}"]
-            proc = subprocess.Popen(args, cwd=str(term.parent))
+            started_at = time.time()
+            # Must run on the interactive desktop or MT5 skips writing the HTML report.
             try:
-                proc.wait(timeout=900)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                raise RuntimeError("Strategy Tester process did not exit in time")
+                rc = _launch_tester_interactive(term, cfg_ini, timeout_s=900)
+            except Exception:
+                # Fallback for hosts without schtasks /IT (still better than nothing).
+                proc = subprocess.Popen(
+                    [str(term), "/portable", f"/config:{cfg_ini}"],
+                    cwd=str(term.parent),
+                )
+                try:
+                    proc.wait(timeout=900)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise RuntimeError("Strategy Tester process did not exit in time") from None
+                rc = proc.returncode if proc.returncode is not None else 0
 
-            if proc.returncode not in (0, None):
-                hint = _recent_journal_hint(term.parent)
+            if rc not in (0, None):
+                hint = _recent_journal_hint(term.parent, not_before=started_at)
                 if hint:
-                    raise RuntimeError(f"Strategy Tester exited ({proc.returncode}): {hint}")
+                    raise RuntimeError(f"Strategy Tester exited ({rc}): {hint}")
 
             candidates = [
                 term.parent / f"{report_stem}.htm",
@@ -497,9 +609,9 @@ def run_backtest_job(
                 if p.suffix.lower() in (".htm", ".html"):
                     candidates.append(p)
             try:
-                return _wait_for_report(candidates, timeout_s=90)
+                return _wait_for_report(candidates, timeout_s=120)
             except RuntimeError:
-                hint = _recent_journal_hint(term.parent)
+                hint = _recent_journal_hint(term.parent, not_before=started_at)
                 if hint:
                     raise RuntimeError(f"Strategy Tester timed out — no HTML report produced ({hint})") from None
                 raise
