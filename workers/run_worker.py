@@ -113,6 +113,66 @@ def main() -> None:
                 continue
             job_type = str(job.get("job_type") or "sync")
             account_id = job.get("trading_account_id")
+
+            # Strategy Lab auto-backtest — no investor credentials / broker login.
+            if job_type == "backtest":
+                from jobqueue.redis_queue import set_job_result
+                from workers.backtest_worker import run_backtest_job
+
+                tester_path = (
+                    settings.mt5_tester_terminal_path
+                    or settings.mt5_terminal_path
+                    or ""
+                )
+                if not tester_path:
+                    result = {
+                        "ok": False,
+                        "error": "MT5_TESTER_TERMINAL_PATH (or MT5_TERMINAL_PATH) is not configured",
+                        "backtest_id": job.get("backtest_id"),
+                    }
+                else:
+                    lock_key = lock_key_for_terminal(
+                        "mt5", tester_path, fallback_key=settings.mt5_lock_key
+                    )
+                    log.info(
+                        "Claimed backtest job backtest_id=%s job_id=%s terminal=%s",
+                        job.get("backtest_id"),
+                        job.get("job_id"),
+                        tester_path,
+                    )
+                    result = run_backtest_job(
+                        job=job,
+                        http=http,
+                        supabase_url=settings.supabase_url,
+                        service_key=settings.supabase_service_role_key,
+                        terminal_path=tester_path,
+                        redis_client=client,
+                        lock_key=lock_key,
+                        lock_ttl_seconds=max(900, settings.mt5_lock_ttl_seconds),
+                        lock_wait_seconds=max(180, settings.mt5_lock_wait_seconds),
+                    )
+                if job.get("job_id"):
+                    set_job_result(
+                        client,
+                        settings.redis_queue_key,
+                        job["job_id"],
+                        {
+                            "status": "done",
+                            "job_type": "backtest",
+                            **result,
+                        },
+                    )
+                if result.get("ok"):
+                    log.info("Backtest job succeeded backtest_id=%s result=%s", job.get("backtest_id"), result)
+                else:
+                    log.warning(
+                        "Backtest job failed backtest_id=%s error=%s",
+                        job.get("backtest_id"),
+                        result.get("error"),
+                    )
+                ack_job(client, settings.redis_queue_key, job)
+                continue
+
             try:
                 job = resolve_job_credentials(
                     http,

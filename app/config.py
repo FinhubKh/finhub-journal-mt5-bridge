@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     mt5_terminal_path: str = ""
     # Optional JSON map (server prefix → terminal64.exe). See config/mt5_terminal_map.json.
     mt5_terminal_map_path: str = ""
+    # Dedicated portable used for Strategy Lab auto-backtests (optional; falls back to MT5_TERMINAL_PATH).
+    mt5_tester_terminal_path: str = Field(
+        default="",
+        validation_alias=AliasChoices("MT5_TESTER_TERMINAL_PATH"),
+    )
     # Portable MetaTrader 4 terminal.exe used for investor-password sync.
     mt4_terminal_path: str = ""
     # Optional JSON map (server prefix → terminal.exe). See config/mt4_terminal_map.json.

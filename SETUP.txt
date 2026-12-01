@@ -26,6 +26,9 @@ Configuration
     INVESTOR_CRED_ENCRYPTION_KEY - same 64-hex key as the journal (decrypt at worker)
     REDIS_URL - use redis://127.0.0.1:6379/0 for the HOST worker
     MT5_TERMINAL_PATH - full path to terminal64.exe (doubled backslashes in .env)
+    MT5_TESTER_TERMINAL_PATH - optional dedicated portable for Strategy Lab
+      auto-backtests (POST /jobs/backtest). Falls back to MT5_TERMINAL_PATH.
+      Pre-cache symbol history on that portable (GUI once or cache-brokers.ps1).
     WORKER_POOL_SIZE, HISTORY_LOOKBACK_DAYS, HISTORY_BACKFILL_DAYS, etc.
     Tiered sync: first Connect uses HISTORY_LOOKBACK_DAYS; a follow-up job then
     deep-backfills HISTORY_BACKFILL_DAYS once. boot-bridge.ps1 warms every slot

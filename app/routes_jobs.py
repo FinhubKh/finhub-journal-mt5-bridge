@@ -37,6 +37,17 @@ class VerifyJobBody(BaseModel):
     server: str | None = None
 
 
+class BacktestJobBody(BaseModel):
+    backtest_id: str = Field(min_length=1)
+    user_id: str = Field(min_length=1)
+    ea_storage_path: str = Field(min_length=1)
+    symbol: str = Field(min_length=1)
+    timeframe: str = "H1"
+    deposit: float = 10000
+    from_date: str = Field(min_length=8)
+    to_date: str = Field(min_length=8)
+
+
 def _workers_alive(redis_client, heartbeat_key: str) -> bool | None:
     try:
         return bool(redis_client.get(heartbeat_key))
@@ -267,6 +278,37 @@ def create_verify_job(
         job_type="verify",
     )
     return {"job_id": job_id, **{k: pending[k] for k in ("queue_ahead", "queue_position") if k in pending}}
+
+
+@router.post("/jobs/backtest", status_code=202)
+def create_backtest_job(
+    body: BacktestJobBody,
+    request: Request,
+    x_bridge_token: str | None = Header(default=None),
+):
+    """Queue an MT5 Strategy Tester run for Strategy Lab (no investor login)."""
+    _require_bridge_token(request, x_bridge_token)
+    settings = request.app.state.settings
+    payload = {
+        "job_type": "backtest",
+        "backtest_id": body.backtest_id,
+        "user_id": body.user_id,
+        "ea_storage_path": body.ea_storage_path,
+        "symbol": body.symbol,
+        "timeframe": body.timeframe,
+        "deposit": body.deposit,
+        "from_date": body.from_date,
+        "to_date": body.to_date,
+        # Placeholder so queue tooling that expects an account id does not NPE.
+        "trading_account_id": f"backtest:{body.backtest_id}",
+        "priority": "front",
+    }
+    job_id = enqueue_job(
+        request.app.state.redis,
+        settings.redis_queue_key,
+        payload,
+    )
+    return {"job_id": job_id, "ok": True}
 
 
 @router.get("/jobs/{job_id}/result")
