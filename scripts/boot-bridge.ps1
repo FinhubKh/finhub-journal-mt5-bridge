@@ -13,11 +13,23 @@ function Log($m) {
   Add-Content -Path $Log -Value $line -ErrorAction SilentlyContinue
 }
 
+function Start-Detached($exe, $argLine, $cwd) {
+  # Survive OpenSSH session teardown (Start-Process from SSH gets killed on disconnect).
+  $cmd = "`"$exe`" $argLine"
+  $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine      = $cmd
+    CurrentDirectory = $cwd
+  }
+  return $res.ProcessId
+}
+
 function Ensure-Port($port, $moduleArgs) {
   $listening = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
   if ($listening) { return }
   Log "Starting API on port $port"
-  Start-Process -FilePath $VenvPy -ArgumentList $moduleArgs -WorkingDirectory $Root -WindowStyle Hidden
+  $argLine = ($moduleArgs -join " ")
+  $pid = Start-Detached $VenvPy $argLine $Root
+  Log ("Detached API port={0} pid={1}" -f $port, $pid)
 }
 
 function Stop-CmdMatches($pattern) {
@@ -172,7 +184,8 @@ if ($venvSup.Count -gt 1 -or $venvWorkers.Count -gt 2) {
 
 if ($venvSup.Count -eq 0) {
   Log "Starting workers.supervisor"
-  Start-Process -FilePath $VenvPy -ArgumentList "-m", "workers.supervisor" -WorkingDirectory $Root -WindowStyle Minimized
+  $supPid = Start-Detached $VenvPy "-m workers.supervisor" $Root
+  Log ("Detached supervisor pid={0}" -f $supPid)
 } else {
   Log ("supervisor already running pid={0}" -f $venvSup[0].ProcessId)
 }

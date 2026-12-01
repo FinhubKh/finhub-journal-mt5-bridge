@@ -108,6 +108,19 @@ function Restart-NamedTask([string]$Name) {
   return $true
 }
 
+function Start-DetachedProcess([string]$Exe, [string]$ArgLine, [string]$Cwd) {
+  # Break out of the OpenSSH job object so the process survives when deploy SSH ends.
+  $cmd = "`"$Exe`" $ArgLine"
+  $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine      = $cmd
+    CurrentDirectory = $Cwd
+  }
+  if ($res.ReturnValue -ne 0) {
+    throw ("Win32_Process.Create failed code={0} cmd={1}" -f $res.ReturnValue, $cmd)
+  }
+  return $res.ProcessId
+}
+
 # 3) Restart API via scheduled tasks (SYSTEM) so it survives SSH logoff.
 # Start-Process uvicorn from this session dies when deploy SSH ends.
 Log "Restarting API scheduled tasks"
@@ -124,9 +137,10 @@ Start-Sleep -Seconds 2
 $api80 = Restart-NamedTask "FinhubkhApi80"
 $api8788 = Restart-NamedTask "FinhubkhApi8788"
 if (-not ($api80 -or $api8788)) {
-  Log "No API scheduled tasks - starting uvicorn as last resort"
-  Start-Process -FilePath $VenvPy -ArgumentList "-m","uvicorn","app.main:app","--host","0.0.0.0","--port","80" -WorkingDirectory $Root -WindowStyle Hidden
-  Start-Process -FilePath $VenvPy -ArgumentList "-m","uvicorn","app.main:app","--host","0.0.0.0","--port","8788" -WorkingDirectory $Root -WindowStyle Hidden
+  Log "No API scheduled tasks - starting uvicorn detached (SSH-safe)"
+  $pid80 = Start-DetachedProcess $VenvPy "-m uvicorn app.main:app --host 0.0.0.0 --port 80" $Root
+  $pid8788 = Start-DetachedProcess $VenvPy "-m uvicorn app.main:app --host 0.0.0.0 --port 8788" $Root
+  Log ("Detached uvicorn80={0} uvicorn8788={1}" -f $pid80, $pid8788)
 }
 
 # 4) Restart supervisor/workers only (do NOT kill terminal64)
@@ -153,12 +167,14 @@ if (-not (Restart-NamedTask "FinhubkhMt5Worker")) {
       Log "Started FinhubkhMt5Worker scheduled task"
     } catch {
       Log ("WARNING: could not register/start FinhubkhMt5Worker: {0}" -f $_.Exception.Message)
-      Log "Starting workers.supervisor via process (fallback)"
-      Start-Process -FilePath $VenvPy -ArgumentList "-m","workers.supervisor" -WorkingDirectory $Root -WindowStyle Minimized
+      Log "Starting workers.supervisor detached (SSH-safe fallback)"
+      $supPid = Start-DetachedProcess $VenvPy "-m workers.supervisor" $Root
+      Log ("Detached supervisor pid={0}" -f $supPid)
     }
   } else {
-    Log "Starting workers.supervisor via process (no FinhubkhMt5Worker task)"
-    Start-Process -FilePath $VenvPy -ArgumentList "-m","workers.supervisor" -WorkingDirectory $Root -WindowStyle Minimized
+    Log "Starting workers.supervisor detached (no FinhubkhMt5Worker task)"
+    $supPid = Start-DetachedProcess $VenvPy "-m workers.supervisor" $Root
+    Log ("Detached supervisor pid={0}" -f $supPid)
   }
 }
 
