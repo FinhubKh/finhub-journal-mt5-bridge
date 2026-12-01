@@ -47,8 +47,8 @@ _TERMINAL_ERROR_HINTS = (
 # Re-pull a little before the last successful sync in case a deal settled
 # late or a prior sync was cut short, without re-walking the full history.
 INCREMENTAL_SYNC_OVERLAP_HOURS = 24
-# One-shot first sync walks this far back (default ~20y ≈ full retail history).
-# Later Sync Now stays incremental. Override via HISTORY_BACKFILL_DAYS.
+# Deep history / cashflow backfill (~20y). Runs as a follow-up job after the
+# quick first sync so users see recent trades ASAP. Override via HISTORY_BACKFILL_DAYS.
 DEFAULT_HISTORY_BACKFILL_DAYS = 7300
 
 
@@ -69,19 +69,24 @@ def _resolve_sync_window(
     trading_account_id: str,
     lookback_days: int,
     backfill_days: int = DEFAULT_HISTORY_BACKFILL_DAYS,
-) -> tuple[datetime, datetime, str, bool]:
-    """Returns (date_from, date_to, sync_kind, cashflow_backfill).
+) -> tuple[datetime, datetime, str, bool, bool]:
+    """Returns (date_from, date_to, sync_kind, cashflow_backfill, schedule_deep_backfill).
 
-    sync_kind is "first" (no prior successful sync on record), "incremental"
-    (there is a last_synced_at to pull forward from), or "unknown" (the
-    credentials lookup itself failed, so we can't tell which — falls back
-    to the full lookback window either way).
+    sync_kind:
+      - "first" — no prior sync; quick window only (lookback_days), then queue deep backfill
+      - "backfill" — deep full-history pass (cashflow_backfill_done_at still null)
+      - "incremental" — normal refresh from last_synced_at
+      - "unknown" — credentials lookup failed; short lookback fallback
 
-    cashflow_backfill is True when this sync used the one-shot full-history
-    window and should stamp cashflow_backfill_done_at after success.
+    cashflow_backfill is True when this sync used the deep window and should stamp
+    cashflow_backfill_done_at after success.
+
+    schedule_deep_backfill is True after a successful quick first sync so the worker
+    can enqueue a normal-priority follow-up for the deep window.
     """
     date_to = datetime.now(timezone.utc)
-    full_history_from = date_to - timedelta(days=lookback_days)
+    lookback = max(1, int(lookback_days or 90))
+    full_history_from = date_to - timedelta(days=lookback)
     days = max(1, int(backfill_days or DEFAULT_HISTORY_BACKFILL_DAYS))
     backfill_from = date_to - timedelta(days=days)
     try:
@@ -94,20 +99,19 @@ def _resolve_sync_window(
         last_synced_at = (creds or {}).get("last_synced_at")
         backfill_done = (creds or {}).get("cashflow_backfill_done_at")
 
-        # First sync — pull full history once (chunked under the terminal lock).
+        # First sync — recent window only so Connect / Sync Now feels fast.
         if not last_synced_at:
-            return backfill_from, date_to, "first", True
+            return full_history_from, date_to, "first", False, True
 
-        # Accounts that synced before the flag existed get one more full pass,
-        # then switch to incremental forever (even with zero cashflows).
+        # Deep pass still outstanding (tiered follow-up or pre-tiered accounts).
         if not backfill_done:
-            return backfill_from, date_to, "incremental", True
+            return backfill_from, date_to, "backfill", True, False
 
         since = datetime.fromisoformat(str(last_synced_at).replace("Z", "+00:00"))
         date_from = since - timedelta(hours=INCREMENTAL_SYNC_OVERLAP_HOURS)
-        return max(date_from, full_history_from), date_to, "incremental", False
+        return max(date_from, full_history_from), date_to, "incremental", False, False
     except Exception:
-        return full_history_from, date_to, "unknown", False
+        return full_history_from, date_to, "unknown", False, False
 
 
 def _mt5_error_detail(mt5) -> str:
@@ -274,6 +278,7 @@ def _sync_result(
     error: str | None = None,
     count: int | None = None,
     error_code: str | None = None,
+    schedule_deep_backfill: bool = False,
 ) -> dict:
     payload = {
         "status": "done",
@@ -286,6 +291,8 @@ def _sync_result(
         payload["error_code"] = error_code
     if count is not None:
         payload["count"] = count
+    if schedule_deep_backfill:
+        payload["schedule_deep_backfill"] = True
     return payload
 
 
@@ -314,6 +321,7 @@ def run_sync_job(
     login_ok = False
     sync_kind = "unknown"
     cashflow_backfill = False
+    schedule_deep_backfill = False
     failure = ("", None)
 
     def _store(result: dict) -> dict:
@@ -350,7 +358,7 @@ def run_sync_job(
             )
         except Exception:
             pass
-        date_from, date_to, sync_kind, cashflow_backfill = _resolve_sync_window(
+        date_from, date_to, sync_kind, cashflow_backfill, schedule_deep_backfill = _resolve_sync_window(
             http,
             supabase_url=supabase_url,
             service_key=service_key,
@@ -429,9 +437,9 @@ def run_sync_job(
         trades = deals_to_trades(deals or [])
         cashflows = deals_to_cashflows(deals or [])
         if not trades and not cashflows:
-            if sync_kind == "incremental":
-                # Nothing new is a successful sync — advance the watermark so the
-                # UI doesn't treat an idle account as failed.
+            if sync_kind in ("incremental", "first", "backfill"):
+                # Empty window is still success: advance watermark / finish deep pass.
+                # Quick first sync with 0 rows still schedules deep backfill (older history).
                 try:
                     record_sync_success(
                         http,
@@ -442,11 +450,16 @@ def run_sync_job(
                 except Exception:
                     pass
                 _mark_backfill_done()
-                return _store(_sync_result(job, ok=True, count=0))
+                return _store(
+                    _sync_result(
+                        job,
+                        ok=True,
+                        count=0,
+                        schedule_deep_backfill=schedule_deep_backfill,
+                    )
+                )
 
-            msg, error_code = {
-                "first": (NO_TRADES_EVER_MSG, "no_trades"),
-            }.get(sync_kind, (NO_TRADES_UNKNOWN_MSG, "no_trades"))
+            msg, error_code = NO_TRADES_UNKNOWN_MSG, "no_trades"
             # MT4 only exports what Account History has loaded — surface that clearly.
             platform = str(job.get("platform") or "").lower()
             last_error = getattr(mt5, "last_error", None)
@@ -510,7 +523,14 @@ def run_sync_job(
             )
             count += saved_cash.get("inserted", len(cashflows))
         _mark_backfill_done()
-        return _store(_sync_result(job, ok=True, count=count))
+        return _store(
+            _sync_result(
+                job,
+                ok=True,
+                count=count,
+                schedule_deep_backfill=schedule_deep_backfill,
+            )
+        )
     except Exception as exc:
         msg = f"Broker server didn't respond, try again ({type(exc).__name__})"
         try:

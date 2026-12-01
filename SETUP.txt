@@ -26,7 +26,10 @@ Configuration
     INVESTOR_CRED_ENCRYPTION_KEY - same 64-hex key as the journal (decrypt at worker)
     REDIS_URL - use redis://127.0.0.1:6379/0 for the HOST worker
     MT5_TERMINAL_PATH - full path to terminal64.exe (doubled backslashes in .env)
-    WORKER_POOL_SIZE, HISTORY_LOOKBACK_DAYS, etc.
+    WORKER_POOL_SIZE, HISTORY_LOOKBACK_DAYS, HISTORY_BACKFILL_DAYS, etc.
+    Tiered sync: first Connect uses HISTORY_LOOKBACK_DAYS; a follow-up job then
+    deep-backfills HISTORY_BACKFILL_DAYS once. boot-bridge.ps1 warms every slot
+    listed in config/mt5_terminal_map.json and config/mt4_terminal_map.json.
 
   Data flow: journal queues a job -> worker reads MT5 -> worker writes trades to
   Supabase. The web app only fetches from the database (no journal HTTP callback).
@@ -64,36 +67,35 @@ Windows host worker (MT5)
   Start the worker pool (keep this process running):
     python -m workers.supervisor
 
-GCP Windows VM (Finhubkh project)
-  VM name: finhubkh-mt5-bridge
-  Zone:    asia-southeast1-b
-  Static IP: 35.197.132.210 (finhubkh-mt5-bridge-ip)
-  Domain:  https://bridge.finhubkh.com  (Cloudflare proxied A → static IP, SSL Flexible → :80)
-  Direct:  http://35.197.132.210:8788  (token-authed; firewall tag finhubkh-mt5-bridge)
-  RDP:     TCP 3389 (allowlisted to admin IP via finhubkh-mt5-bridge-rdp)
+Production host: Windows PC "yourmom" (NOT GCP)
+  Tailscale name: yourmom
+  Tailscale IP:   100.126.100.24
+  Private API:    http://100.126.100.24:8788  (token-authed; Mac ↔ yourmom over Tailscale)
+  Public URL:     https://bridge.finhubkh.com  (Cloudflare Tunnel → yourmom :8788/:80)
+  Code path:      C:\finhubkh\finhubkh-mt5-bridge
 
-  Cloudflare DNS (zone finhubkh.com):
-    Type A | Name bridge | Content 35.197.132.210 | Proxy ON (orange cloud)
-    SSL/TLS mode for this host: Flexible (or Full if you terminate TLS on the VM)
-
-  On the VM (elevated PowerShell), after copying this folder + .env to
-  C:\finhubkh-mt5-bridge:
+  On yourmom (elevated PowerShell), after copying this folder + .env:
     Set-ExecutionPolicy Bypass -Scope Process -Force
     .\scripts\bootstrap-windows.ps1
-    # Install MetaTrader 5, start Docker Desktop (Linux containers), reboot if asked
+    # Install MetaTrader 5 / portable slots, then:
+    .\scripts\boot-bridge.ps1
     .\scripts\start-bridge.ps1
     .\scripts\register-worker-task.ps1
 
-  Health: curl http://127.0.0.1:8788/health
+  Health (from Mac with Tailscale up):
+    curl http://100.126.100.24:8788/health
+  Health (on yourmom):
+    curl http://127.0.0.1:8788/health
   Journal: set MT5_BRIDGE_URL=https://bridge.finhubkh.com (Vercel + local .env)
+           # private fallback: http://100.126.100.24:8788
 
 CI/CD (GitHub Actions)
   Repo: FinhubKh/finhub-journal-mt5-bridge
   On push to main (and workflow_dispatch):
     1) pytest on Ubuntu
-    2) rsync/tar app code to the Windows VM (never overwrites .env / .venv)
+    2) rsync/tar app code to yourmom over SSH (never overwrites .env / .venv)
     3) pip refresh + restart API + workers.supervisor (MT5 terminal stays running)
-  Secrets required: BRIDGE_SSH_HOST, BRIDGE_SSH_USER, BRIDGE_SSH_KEY
+  Secrets required: BRIDGE_SSH_HOST (yourmom Tailscale IP/hostname), BRIDGE_SSH_USER, BRIDGE_SSH_KEY
   Optional: BRIDGE_SSH_PORT (default 22)
   Manual deploy: Actions → “CI + Deploy” → Run workflow
 
@@ -145,8 +147,8 @@ Security notes
     Supabase using INVESTOR_CRED_ENCRYPTION_KEY — same key as the journal).
   - BRIDGE_SERVICE_TOKEN must match the journal; never commit .env.
   - Dashboard at / requires the bridge token (?token= or x-bridge-token).
-  - Prefer Cloudflare Full (strict) TLS to the VM (not Flexible) for bridge.finhubkh.com.
-  - Prefer binding/exposing API 8788 only to your journal network / VPN / firewall allowlist.
+  - Public reachability is via Cloudflare Tunnel to yourmom; private ops use Tailscale.
+  - Prefer binding API 8788 to localhost + Tailscale; do not expose it on the public internet.
 
 Delivery semantics
   - Claimed jobs move to a processing list with metadata; workers ack on finish.

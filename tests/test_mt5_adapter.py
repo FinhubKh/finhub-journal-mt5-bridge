@@ -48,7 +48,9 @@ def test_keep_buy_even_when_type_is_zero():
 def test_keep_balance_deal_with_non_in_out_entry():
     assert keep_history_deal(2, 2) is True
     assert keep_history_deal(3, 6) is True
-    assert keep_history_deal(2, 0) is False
+    # INOUT / OUT_BY trade deals must be kept (Exness and others use these).
+    assert keep_history_deal(2, 0) is True
+    assert keep_history_deal(3, 1) is True
 
 
 def test_map_buy_and_balance_types():

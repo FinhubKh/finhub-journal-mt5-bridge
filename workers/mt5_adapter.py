@@ -17,17 +17,19 @@ def _deal_type_int(value) -> int:
 
 
 def keep_history_deal(entry, deal_type) -> bool:
-    """Keep IN/OUT trades and balance/credit deals (any entry)."""
-    return entry in (0, 1) or deal_type in CASH_DEAL_TYPES
+    """Keep IN/OUT/INOUT/OUT_BY trades and balance/credit deals (any entry)."""
+    # DEAL_ENTRY_IN=0, OUT=1, INOUT=2 (reversal), OUT_BY=3
+    return entry in (0, 1, 2, 3) or deal_type in CASH_DEAL_TYPES
 
 
 def map_history_deal(d) -> dict:
     deal_type = _deal_type_int(getattr(d, "type", None))
+    entry_i = int(getattr(d, "entry", 1) or 0)
     return {
         "ticket": int(d.ticket),
         "order": int(d.order),
         "position_id": int(d.position_id),
-        "entry": "in" if d.entry == 0 else "out",
+        "entry": "in" if entry_i == 0 else "out",
         "type": "buy" if deal_type == 0 else "sell" if deal_type == 1 else str(deal_type),
         "symbol": d.symbol,
         "price": float(d.price),
@@ -54,18 +56,22 @@ class MetaTrader5Adapter:
         self._server = None
 
     def _same_session(self, path, login, password, server) -> bool:
+        from pathlib import Path as _Path
+
         return (
             self._session_ready
-            and self._path == (path or "").replace("\\", "/")
+            and self._path == (str(_Path(path)) if path else "")
             and self._login == int(login)
             and self._password == password
             and self._server == server
         )
 
     def initialize(self, path, login, password, server, timeout_ms=15000) -> bool:
-        # Forward slashes + portable mode avoid common IPC timeouts on Windows
-        # Server / Hyper-V VPS installs under Program Files.
-        normalized = (path or "").replace("\\", "/")
+        # Keep native Windows separators. Forward slashes hash to a different
+        # named-pipe id, so MetaTrader5.initialize never finds the running terminal.
+        from pathlib import Path as _Path
+
+        normalized = str(_Path(path)) if path else ""
         login_i = int(login)
 
         if self._same_session(normalized, login_i, password, server):

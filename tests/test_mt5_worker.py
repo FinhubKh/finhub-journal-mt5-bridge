@@ -296,13 +296,13 @@ def test_worker_backfills_cashflows_for_existing_investor_account():
     assert seen["payload"][0]["amount"] == 5000
 
 
-def test_worker_uses_full_history_on_first_sync():
+def test_worker_uses_quick_window_on_first_sync_and_schedules_deep_backfill():
     client = httpx.Client(transport=_supabase_transport())
     mt5 = FakeMt5()
     from datetime import datetime, timezone
 
     before = datetime.now(timezone.utc)
-    run_sync_job(
+    result = run_sync_job(
         job={"trading_account_id": "a1", "login": "1", "password": "p", "server": "S"},
         mt5=mt5,
         http=client,
@@ -313,9 +313,11 @@ def test_worker_uses_full_history_on_first_sync():
         redis_client=FakeLockRedis(),
         lock_wait_seconds=1,
     )
-    # No last_synced_at -> full history backfill (~20y).
+    # Tiered first sync: recent lookback only; deep history is a follow-up job.
     days = (before - mt5.seen_date_from).days
-    assert 7000 <= days <= 7400
+    assert 80 <= days <= 100
+    assert result["ok"] is True
+    assert result.get("schedule_deep_backfill") is True
 
 
 def test_worker_backfills_cashflows_even_after_prior_trade_sync():
@@ -404,7 +406,7 @@ def test_worker_uses_incremental_window_after_prior_sync():
     assert abs((mt5.seen_date_from - expected_from).total_seconds()) < 2
 
 
-def test_worker_reports_never_traded_on_first_sync_with_no_deals():
+def test_worker_quick_first_sync_empty_still_schedules_deep_backfill():
     client = httpx.Client(transport=_supabase_transport())  # no last_synced_at -> first sync
     result = run_sync_job(
         job={"trading_account_id": "a1", "login": "1", "password": "p", "server": "S"},
@@ -417,8 +419,10 @@ def test_worker_reports_never_traded_on_first_sync_with_no_deals():
         redis_client=FakeLockRedis(),
         lock_wait_seconds=1,
     )
-    assert result["ok"] is False
-    assert result["error"] == "no_trades"
+    # Empty recent window is OK — deep backfill may still find older history.
+    assert result["ok"] is True
+    assert result["count"] == 0
+    assert result.get("schedule_deep_backfill") is True
     assert result["status"] == "done"
 
 

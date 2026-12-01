@@ -1,0 +1,17 @@
+---
+description: This bridge runs in production on Windows PC yourmom (Tailscale), not GCP.
+alwaysApply: true
+---
+
+# Production hosting
+
+This repo is deployed to a **live Windows PC named yourmom** (Tailscale), not GCP and not only developed locally.
+
+- Host: `yourmom` · Tailscale IP `100.126.100.24`
+- Private API: `http://100.126.100.24:8788`
+- Public URL: `https://bridge.finhubkh.com` (Cloudflare Tunnel → yourmom)
+- On-box path: `C:\finhubkh\finhubkh-mt5-bridge` (API + `workers.supervisor` + MT5/MT4)
+- Deploy: GitHub Actions → SSH to yourmom (`.env` never overwritten)
+- Canonical ops doc: `SETUP.txt`
+
+Assume production hosting on yourmom when advising on sync, workers, Tailscale, Cloudflare Tunnel, or brokers. Do not leak `.env` secrets.

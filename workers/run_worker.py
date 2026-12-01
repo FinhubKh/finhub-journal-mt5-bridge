@@ -28,9 +28,31 @@ def _touch_heartbeat(redis_client, key: str, ttl: int, worker_id: str) -> None:
         pass
 
 
+def _enqueue_deep_backfill(redis_client, queue_key: str, *, trading_account_id: str, platform: str, log) -> None:
+    """Queue the deep history pass behind user-facing syncs (normal rpush priority)."""
+    try:
+        job_id = enqueue_job(
+            redis_client,
+            queue_key,
+            {
+                "trading_account_id": trading_account_id,
+                "job_type": "sync",
+                "platform": platform,
+            },
+        )
+        log.info(
+            "Scheduled deep backfill account=%s platform=%s job_id=%s",
+            trading_account_id,
+            platform,
+            job_id,
+        )
+    except Exception:
+        log.exception("Failed to schedule deep backfill account=%s", trading_account_id)
+
+
 def main() -> None:
     from workers.mt4_adapter import MetaTrader4Adapter
-    from workers.mt5_adapter import MetaTrader5Adapter
+    from workers.mt5_pipe_client import MetaTrader5PipeAdapter
     from workers.supervisor import mark_requeue, should_requeue
 
     worker_id = os.environ.get("WORKER_ID", "0")
@@ -41,9 +63,11 @@ def main() -> None:
         raise SystemExit("Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env")
 
     client = make_redis(settings.redis_url)
-    mt5 = MetaTrader5Adapter()
+    # Direct named-pipe client — MetaTrader5.pyd handshake times out on this host
+    # even though the terminal pipe responds to the same protocol.
+    mt5 = MetaTrader5PipeAdapter()
     mt4 = MetaTrader4Adapter()
-    log.info("Worker %s started (pid=%s)", worker_id, os.getpid())
+    log.info("Worker %s started (pid=%s, mt5=pipe)", worker_id, os.getpid())
 
     try:
         n = recover_stale_processing(
@@ -175,6 +199,14 @@ def main() -> None:
                 terminal_path,
             )
             try:
+                # Keep heartbeat alive for the whole job — otherwise /health shows
+                # workers_alive=false during multi-minute MT5 pulls and the UI stalls.
+                _touch_heartbeat(
+                    client,
+                    settings.worker_heartbeat_key,
+                    settings.worker_heartbeat_ttl_seconds,
+                    worker_id,
+                )
                 if job_type == "verify":
                     # Keep the terminal warm so the follow-up sync reuses the session.
                     result = run_verify_job(
@@ -188,6 +220,12 @@ def main() -> None:
                         lock_wait_seconds=min(20, lock_wait),
                         init_timeout_ms=init_timeout,
                         keep_alive=True,
+                    )
+                    _touch_heartbeat(
+                        client,
+                        settings.worker_heartbeat_key,
+                        settings.worker_heartbeat_ttl_seconds,
+                        worker_id,
                     )
                     if result.get("ok"):
                         # Same worker + warm terminal — pull history without a second login.
@@ -221,6 +259,14 @@ def main() -> None:
                             account_id,
                             sync_result.get("ok"),
                         )
+                        if sync_result.get("ok") and sync_result.get("schedule_deep_backfill"):
+                            _enqueue_deep_backfill(
+                                client,
+                                settings.redis_queue_key,
+                                trading_account_id=account_id,
+                                platform=platform,
+                                log=log,
+                            )
                     else:
                         try:
                             adapter.shutdown(force=True)
@@ -255,6 +301,14 @@ def main() -> None:
                             pass
                 if result.get("ok"):
                     log.info("%s job succeeded account=%s result=%s", job_type, account_id, result)
+                    if job_type == "sync" and result.get("schedule_deep_backfill"):
+                        _enqueue_deep_backfill(
+                            client,
+                            settings.redis_queue_key,
+                            trading_account_id=account_id,
+                            platform=platform,
+                            log=log,
+                        )
                 else:
                     log.warning(
                         "%s job failed account=%s error=%s",
