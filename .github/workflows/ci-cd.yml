@@ -32,105 +32,104 @@ jobs:
         run: pytest -q
 
   deploy:
-    name: Deploy to yourmom (Tailscale)
+    name: Deploy on yourmom (self-hosted)
     needs: test
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: ubuntu-latest
+    # Runs ON yourmom — no public SSH and no GitHub→Tailscale hop required.
+    runs-on: [self-hosted, Windows, yourmom, bridge]
     steps:
       - uses: actions/checkout@v4
 
-      # GitHub-hosted runners are not on Tailscale. Join the tailnet so SSH to
-      # yourmom (100.126.100.24) works. Uses reusable+ephemeral TS_AUTHKEY.
-      - name: Connect Tailscale
-        uses: tailscale/github-action@v3
-        with:
-          authkey: ${{ secrets.TS_AUTHKEY }}
-
-      - name: Pack deploy payload
+      - name: Stage payload into C:\finhubkh
+        shell: powershell
         run: |
-          mkdir -p /tmp/bridge-payload
-          rsync -a \
-            --exclude '.git' \
-            --exclude '.venv' \
-            --exclude 'venv' \
-            --exclude '.env' \
-            --exclude 'logs' \
-            --exclude '__pycache__' \
-            --exclude '.pytest_cache' \
-            --exclude '.mypy_cache' \
-            --exclude 'options.png' \
-            --exclude '._*' \
-            --exclude '.DS_Store' \
-            ./ /tmp/bridge-payload/
-          # Avoid macOS AppleDouble junk if anyone packs from a Mac checkout.
-          find /tmp/bridge-payload -name '._*' -delete 2>/dev/null || true
-          tar -C /tmp/bridge-payload -czf /tmp/bridge-deploy.tgz .
+          $ErrorActionPreference = "Stop"
+          $staging = "C:\finhubkh\deploy-staging"
+          $tarball = "C:\finhubkh\bridge-deploy.tgz"
+          New-Item -ItemType Directory -Force -Path C:\finhubkh | Out-Null
+          if (Test-Path $staging) {
+            cmd /c "attrib -r -s -h `"$staging\*.*`" /s /d >nul 2>nul & rd /s /q `"$staging`""
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
-      - name: Configure SSH
-        env:
-          BRIDGE_SSH_KEY: ${{ secrets.BRIDGE_SSH_KEY }}
-          BRIDGE_SSH_HOST: ${{ secrets.BRIDGE_SSH_HOST }}
-          BRIDGE_SSH_USER: ${{ secrets.BRIDGE_SSH_USER }}
-          BRIDGE_SSH_PORT: ${{ secrets.BRIDGE_SSH_PORT }}
-        run: |
-          set -euxo pipefail
-          test -n "$BRIDGE_SSH_KEY"
-          test -n "$BRIDGE_SSH_HOST"
-          test -n "$BRIDGE_SSH_USER"
-          mkdir -p ~/.ssh
-          printf '%s\n' "$BRIDGE_SSH_KEY" > ~/.ssh/bridge_deploy
-          chmod 600 ~/.ssh/bridge_deploy
-          PORT="${BRIDGE_SSH_PORT:-22}"
-          # Wait for Tailscale path to yourmom before keyscan/SSH.
-          for i in $(seq 1 30); do
-            if nc -z -w 2 "$BRIDGE_SSH_HOST" "$PORT"; then
-              echo "SSH reachable try=$i"
-              break
-            fi
-            echo "waiting for Tailscale SSH try=$i"
-            sleep 2
-          done
-          ssh-keyscan -p "$PORT" -H "$BRIDGE_SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
-          cat > ~/.ssh/config <<EOF
-          Host bridge
-            HostName ${BRIDGE_SSH_HOST}
-            User ${BRIDGE_SSH_USER}
-            Port ${PORT}
-            IdentityFile ~/.ssh/bridge_deploy
-            IdentitiesOnly yes
-            StrictHostKeyChecking accept-new
-          EOF
-          ssh -o BatchMode=yes -o ConnectTimeout=15 bridge "hostname"
+          $exclude = @(".git",".venv","venv",".env","logs","__pycache__",".pytest_cache",".mypy_cache","options.png","actions-runner","_work")
+          Get-ChildItem -Force | ForEach-Object {
+            if ($exclude -contains $_.Name -or $_.Name -like "._*") { return }
+            $dest = Join-Path $staging $_.Name
+            if ($_.PSIsContainer) {
+              robocopy $_.FullName $dest /E /NFL /NDL /NJH /NJS /XD __pycache__ .pytest_cache logs .venv .git _work | Out-Null
+              if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($_.Name) code=$LASTEXITCODE" }
+            } else {
+              Copy-Item $_.FullName $dest -Force
+            }
+          }
 
-      - name: Upload and deploy
+          if (Test-Path $tarball) { Remove-Item $tarball -Force }
+          Push-Location $staging
+          try {
+            & tar.exe -czf $tarball .
+            if ($LASTEXITCODE -ne 0) { throw "tar create failed code=$LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+          Copy-Item .\scripts\deploy-remote.ps1 C:\finhubkh\deploy-remote.ps1 -Force
+          Copy-Item .\scripts\deploy-run.ps1 C:\finhubkh\deploy-run.ps1 -Force
+          Write-Host "Staged tarball + deploy scripts"
+
+      - name: Write encryption key (optional)
+        shell: powershell
         env:
           INVESTOR_CRED_ENCRYPTION_KEY: ${{ secrets.INVESTOR_CRED_ENCRYPTION_KEY }}
         run: |
-          set -euxo pipefail
-          ssh bridge 'powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path C:\\finhubkh | Out-Null"'
-          scp /tmp/bridge-deploy.tgz bridge:C:/finhubkh/bridge-deploy.tgz
-          scp scripts/deploy-remote.ps1 bridge:C:/finhubkh/deploy-remote.ps1
-          scp scripts/deploy-run.ps1 bridge:C:/finhubkh/deploy-run.ps1
-          if [ -n "${INVESTOR_CRED_ENCRYPTION_KEY:-}" ]; then
-            printf '%s' "$INVESTOR_CRED_ENCRYPTION_KEY" > /tmp/bridge-enc-key.txt
-            scp /tmp/bridge-enc-key.txt bridge:C:/finhubkh/bridge-enc-key.txt
-            rm -f /tmp/bridge-enc-key.txt
-          fi
-          ssh bridge 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\finhubkh\deploy-run.ps1'
-          echo "---- deploy-run.log (tail) ----"
-          ssh bridge 'powershell -NoProfile -Command "if (Test-Path C:\\finhubkh\\deploy-run.log) { Get-Content C:\\finhubkh\\deploy-run.log -Tail 80 } else { \"missing deploy-run.log\" }"'
-          echo "---- deploy-remote.log (tail) ----"
-          ssh bridge 'powershell -NoProfile -Command "if (Test-Path C:\\finhubkh\\deploy-remote.log) { Get-Content C:\\finhubkh\\deploy-remote.log -Tail 80 } else { \"missing deploy-remote.log\" }"'
+          if ([string]::IsNullOrWhiteSpace($env:INVESTOR_CRED_ENCRYPTION_KEY)) {
+            Write-Host "No INVESTOR_CRED_ENCRYPTION_KEY secret - leaving .env unchanged"
+            if (Test-Path C:\finhubkh\bridge-enc-key.txt) { Remove-Item C:\finhubkh\bridge-enc-key.txt -Force }
+          } else {
+            Set-Content -Path C:\finhubkh\bridge-enc-key.txt -Value $env:INVESTOR_CRED_ENCRYPTION_KEY.Trim() -NoNewline -Encoding ascii
+            Write-Host "Wrote bridge-enc-key.txt"
+          }
 
-      - name: Public health check
+      - name: Run deploy-run.ps1
+        shell: powershell
         run: |
-          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            body=$(curl -fsS --max-time 10 http://bridge.finhubkh.com/health || true)
-            echo "try=$i $body"
-            if echo "$body" | grep -q '"ok": *true'; then
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "Health check failed"
-          exit 1
+          powershell -NoProfile -ExecutionPolicy Bypass -File C:\finhubkh\deploy-run.ps1
+
+      - name: Show deploy logs
+        if: always()
+        shell: powershell
+        run: |
+          Write-Host "---- deploy-run.log ----"
+          if (Test-Path C:\finhubkh\deploy-run.log) { Get-Content C:\finhubkh\deploy-run.log -Tail 80 } else { "missing" }
+          Write-Host "---- deploy-remote.log ----"
+          if (Test-Path C:\finhubkh\deploy-remote.log) { Get-Content C:\finhubkh\deploy-remote.log -Tail 80 } else { "missing" }
+
+      - name: Health check
+        shell: powershell
+        run: |
+          $ok = $false
+          $body = $null
+          for ($i = 1; $i -le 12; $i++) {
+            try {
+              $body = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8788/health -TimeoutSec 10).Content
+              Write-Host "local try=$i $body"
+              if ($body -match '"ok"\s*:\s*true') { $ok = $true; break }
+            } catch {
+              Write-Host "local try=$i fail: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $ok) { throw "Local health check failed" }
+
+          $pubOk = $false
+          for ($i = 1; $i -le 6; $i++) {
+            try {
+              $pub = (Invoke-WebRequest -UseBasicParsing http://bridge.finhubkh.com/health -TimeoutSec 10).Content
+              Write-Host "public try=$i $pub"
+              if ($pub -match '"ok"\s*:\s*true') { $pubOk = $true; break }
+            } catch {
+              Write-Host "public try=$i fail: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $pubOk) { throw "Public health check failed (local was ok)" }
