@@ -47,23 +47,80 @@ def _download_ea(
     return dest
 
 
-def _compile_mq5(metaeditor: Path, mq5: Path, timeout: int = 120) -> Path:
+def _find_metaeditor(terminal: Path) -> Path:
+    parent = terminal.parent
+    for name in ("MetaEditor64.exe", "metaeditor64.exe", "MetaEditor.exe", "metaeditor.exe"):
+        cand = parent / name
+        if cand.exists():
+            return cand
+    raise RuntimeError("MetaEditor64.exe not found next to the tester terminal")
+
+
+def _compile_log_snippet(mq5: Path, limit: int = 12) -> str:
+    log_path = mq5.with_suffix(".log")
+    if not log_path.exists():
+        return ""
+    raw = b""
+    try:
+        raw = log_path.read_bytes()
+    except OSError:
+        return ""
+    text = ""
+    for enc in ("utf-16", "utf-8", "cp1252"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        text = raw.decode("utf-8", errors="ignore")
+    lines = text.splitlines()
+    # Prefer error/warning lines; fall back to the Result footer.
+    useful = [
+        ln.strip()
+        for ln in lines
+        if ln.strip()
+        and (
+            "error" in ln.lower()
+            or "warning" in ln.lower()
+            or ln.strip().startswith("Result:")
+        )
+    ]
+    if not useful:
+        useful = [ln.strip() for ln in lines if ln.strip()][-limit:]
+    return " | ".join(useful[-limit:])[:400]
+
+
+def _compile_mq5(metaeditor: Path, mq5: Path, *, portable_cwd: Path, timeout: int = 180) -> Path:
+    """Compile .mq5 that already sits under the portable MQL5 tree (needed for includes)."""
     ex5 = mq5.with_suffix(".ex5")
     if ex5.exists():
         try:
             ex5.unlink()
         except OSError:
             pass
+    log_path = mq5.with_suffix(".log")
+    if log_path.exists():
+        try:
+            log_path.unlink()
+        except OSError:
+            pass
+
+    # /portable makes MetaEditor use this terminal's MQL5/Include, not Program Files.
     subprocess.run(
-        [str(metaeditor), f"/compile:{mq5}"],
-        cwd=str(mq5.parent),
+        [str(metaeditor), "/portable", f"/compile:{mq5}", "/log"],
+        cwd=str(portable_cwd),
         timeout=timeout,
         capture_output=True,
         text=True,
         check=False,
     )
     if not ex5.exists():
-        raise RuntimeError("MetaEditor did not produce .ex5 — check the EA compiles in MT5")
+        detail = _compile_log_snippet(mq5)
+        raise RuntimeError(
+            "MetaEditor did not produce .ex5 — check the EA compiles in MT5"
+            + (f" ({detail})" if detail else "")
+        )
     return ex5
 
 
@@ -232,20 +289,18 @@ def run_backtest_job(
             dest=local_ea,
         )
 
-        if local_ea.suffix.lower() == ".mq5":
-            meta = term.parent / "metaeditor64.exe"
-            if not meta.exists():
-                meta = term.parent / "metaeditor.exe"
-            if not meta.exists():
-                raise RuntimeError("metaeditor64.exe not found next to the tester terminal")
-            local_ea = _compile_mq5(meta, local_ea)
-
-        # Install EA into tester portable Experts folder
+        # Install into the portable Experts tree first — MetaEditor only resolves
+        # #include paths when the source lives under this terminal's MQL5 folder.
         experts = term.parent / "MQL5" / "Experts" / "Finhubkh"
         experts.mkdir(parents=True, exist_ok=True)
         installed = experts / local_ea.name
         shutil.copy2(local_ea, installed)
-        expert_rel = f"Finhubkh\\{local_ea.stem}"
+
+        if installed.suffix.lower() == ".mq5":
+            meta = _find_metaeditor(term)
+            installed = _compile_mq5(meta, installed, portable_cwd=term.parent)
+
+        expert_rel = f"Finhubkh\\{installed.stem}"
 
         report_stem = f"finhubkh_{backtest_id[:8]}"
         ini = work / "tester.ini"
