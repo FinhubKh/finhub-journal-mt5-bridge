@@ -95,9 +95,14 @@ CI/CD (GitHub Actions)
     1) pytest on Ubuntu
     2) rsync/tar app code to yourmom over SSH (never overwrites .env / .venv)
     3) pip refresh + restart API + workers.supervisor (MT5 terminal stays running)
-  Secrets required: BRIDGE_SSH_HOST (yourmom Tailscale IP/hostname), BRIDGE_SSH_USER, BRIDGE_SSH_KEY
+  Secrets required:
+    BRIDGE_SSH_HOST (yourmom Tailscale IP, e.g. 100.126.100.24)
+    BRIDGE_SSH_USER (Windows user, e.g. bunkh)
+    BRIDGE_SSH_KEY  (private key matching administrators_authorized_keys)
+    TS_AUTHKEY      (Tailscale reusable+ephemeral auth key — runner joins tailnet)
   Optional: BRIDGE_SSH_PORT (default 22)
   Manual deploy: Actions → “CI + Deploy” → Run workflow
+  Note: without TS_AUTHKEY, GitHub runners cannot reach Tailscale-only yourmom.
 
 New broker servers (one-time ops step per broker — NOT per user)
   MT5's automated initialize() only connects instantly to servers the terminal

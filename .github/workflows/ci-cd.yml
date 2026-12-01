@@ -39,6 +39,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # GitHub-hosted runners are not on Tailscale. Join the tailnet so SSH to
+      # yourmom (100.126.100.24) works. Uses reusable+ephemeral TS_AUTHKEY.
+      - name: Connect Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+
       - name: Pack deploy payload
         run: |
           mkdir -p /tmp/bridge-payload
@@ -52,7 +59,11 @@ jobs:
             --exclude '.pytest_cache' \
             --exclude '.mypy_cache' \
             --exclude 'options.png' \
+            --exclude '._*' \
+            --exclude '.DS_Store' \
             ./ /tmp/bridge-payload/
+          # Avoid macOS AppleDouble junk if anyone packs from a Mac checkout.
+          find /tmp/bridge-payload -name '._*' -delete 2>/dev/null || true
           tar -C /tmp/bridge-payload -czf /tmp/bridge-deploy.tgz .
 
       - name: Configure SSH
@@ -62,6 +73,7 @@ jobs:
           BRIDGE_SSH_USER: ${{ secrets.BRIDGE_SSH_USER }}
           BRIDGE_SSH_PORT: ${{ secrets.BRIDGE_SSH_PORT }}
         run: |
+          set -euxo pipefail
           test -n "$BRIDGE_SSH_KEY"
           test -n "$BRIDGE_SSH_HOST"
           test -n "$BRIDGE_SSH_USER"
@@ -69,6 +81,15 @@ jobs:
           printf '%s\n' "$BRIDGE_SSH_KEY" > ~/.ssh/bridge_deploy
           chmod 600 ~/.ssh/bridge_deploy
           PORT="${BRIDGE_SSH_PORT:-22}"
+          # Wait for Tailscale path to yourmom before keyscan/SSH.
+          for i in $(seq 1 30); do
+            if nc -z -w 2 "$BRIDGE_SSH_HOST" "$PORT"; then
+              echo "SSH reachable try=$i"
+              break
+            fi
+            echo "waiting for Tailscale SSH try=$i"
+            sleep 2
+          done
           ssh-keyscan -p "$PORT" -H "$BRIDGE_SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
           cat > ~/.ssh/config <<EOF
           Host bridge
@@ -76,8 +97,10 @@ jobs:
             User ${BRIDGE_SSH_USER}
             Port ${PORT}
             IdentityFile ~/.ssh/bridge_deploy
+            IdentitiesOnly yes
             StrictHostKeyChecking accept-new
           EOF
+          ssh -o BatchMode=yes -o ConnectTimeout=15 bridge "hostname"
 
       - name: Upload and deploy
         env:
@@ -102,7 +125,6 @@ jobs:
       - name: Public health check
         run: |
           for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            # Origin :80 is what Cloudflare Flexible proxies; journal uses HTTP.
             body=$(curl -fsS --max-time 10 http://bridge.finhubkh.com/health || true)
             echo "try=$i $body"
             if echo "$body" | grep -q '"ok": *true'; then
