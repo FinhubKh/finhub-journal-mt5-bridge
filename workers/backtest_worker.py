@@ -261,14 +261,53 @@ def _kill_terminals_for_path(terminal_path: str) -> None:
 
 
 def _terminal_pids(terminal_path: str) -> list[int]:
+    """PIDs for this portable terminal64 (tolerant of doubled-backslash .env paths)."""
+    from workers.terminal_process import cmdline_refers_to_exe, normalize_exe_path
+
+    pids: list[int] = []
     try:
         from workers.mt5_pipe_client import Mt5PipeClient
 
         client = Mt5PipeClient()
         client._path = terminal_path
-        return client._pids_for_terminal_path(terminal_path) or []
+        pids = list(client._pids_for_terminal_path(terminal_path) or [])
+    except Exception:
+        pids = []
+    if pids:
+        return pids
+
+    # Fallback: scan all terminal64.exe and match normalized path / parent folder.
+    try:
+        ps = (
+            "Get-CimInstance Win32_Process -Filter \"Name = 'terminal64.exe'\" | "
+            "ForEach-Object { '{0}`t{1}' -f $_.ProcessId, $_.CommandLine }"
+        )
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps],
+            text=True,
+            errors="replace",
+            timeout=15,
+        )
     except Exception:
         return []
+    needle = normalize_exe_path(terminal_path)
+    parent = normalize_exe_path(str(Path(terminal_path).parent))
+    for raw in out.splitlines():
+        line = raw.strip()
+        if "\t" not in line:
+            continue
+        pid_s, cmdline = line.split("\t", 1)
+        if cmdline_refers_to_exe(cmdline, terminal_path):
+            pass
+        else:
+            hay = cmdline.replace("/", "\\").lower()
+            if not (needle and needle in hay) and not (parent and parent in hay and "terminal64.exe" in hay):
+                continue
+        try:
+            pids.append(int(pid_s.strip()))
+        except ValueError:
+            continue
+    return pids
 
 
 def _recent_journal_hint(terminal_dir: Path, *, not_before: float | None = None) -> str:
@@ -322,102 +361,55 @@ def _wait_for_report(candidates: list[Path], timeout_s: int = 900) -> Path:
 
 def _launch_tester_interactive(terminal: Path, cfg_ini: Path, timeout_s: int = 900) -> int:
     """
-    Start terminal64 via an interactive one-shot Scheduled Task.
+    Start terminal64 in the worker's own desktop session and wait for exit.
 
-    HTML Strategy Tester reports are only written when the process has a real
-    interactive desktop. Workers restarted over SSH often lack that, so a plain
-    subprocess.Popen finishes the test but never emits .htm.
+    Finhubkh-Bridge-Worker already runs as an interactive (/IT) task, so a nested
+    schtasks /IT often never spawns terminal64. PowerShell Start-Process -Wait in
+    this process is the reliable path for HTML report generation.
     """
-    task = f"FinhubkhTester-{os.getpid()}-{int(time.time())}"
-    wrapper = Path(os.environ.get("TEMP", r"C:\finhubkh\tmp")) / f"{task}.ps1"
     term_s = str(terminal).replace("'", "''")
     cfg_s = str(cfg_ini).replace("'", "''")
     cwd_s = str(terminal.parent).replace("'", "''")
-    # -Wait so the scheduled task stays running until MT5 exits (ShutdownTerminal=1).
     script = (
-        f"Set-Location -LiteralPath '{cwd_s}'\r\n"
+        f"Set-Location -LiteralPath '{cwd_s}'; "
         f"$p = Start-Process -FilePath '{term_s}' "
         f"-ArgumentList @('/portable','/config:{cfg_s}') "
-        f"-WorkingDirectory '{cwd_s}' -PassThru -Wait\r\n"
-        f"if ($null -eq $p.ExitCode) {{ exit 0 }} else {{ exit $p.ExitCode }}\r\n"
+        f"-WorkingDirectory '{cwd_s}' -PassThru; "
+        f"if (-not $p) {{ exit 1 }}; "
+        f"$p.WaitForExit({int(timeout_s) * 1000}); "
+        f"if (-not $p.HasExited) {{ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; exit 124 }}; "
+        f"exit $(if ($null -eq $p.ExitCode) {{ 0 }} else {{ $p.ExitCode }})"
     )
-    wrapper.parent.mkdir(parents=True, exist_ok=True)
-    wrapper.write_text(script, encoding="ascii", errors="replace")
+    # Give MT5 a moment to appear, then ensure we actually spawned it.
+    proc = subprocess.Popen(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        cwd=str(terminal.parent),
+    )
+    appear_deadline = time.time() + 45
+    seen = False
+    while time.time() < appear_deadline:
+        if _terminal_pids(str(terminal)):
+            seen = True
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(1)
+    if not seen and proc.poll() is not None:
+        raise RuntimeError(
+            "Strategy Tester failed to start terminal64 — is the bridge worker running "
+            "in an interactive desktop session?"
+        )
     try:
-        create = subprocess.run(
-            [
-                "schtasks",
-                "/Create",
-                "/TN",
-                task,
-                "/TR",
-                f"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{wrapper}\"",
-                "/SC",
-                "ONCE",
-                "/ST",
-                "23:59",
-                "/RL",
-                "LIMITED",
-                "/F",
-                "/IT",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if create.returncode != 0:
-            raise RuntimeError(
-                "Could not create interactive tester task: "
-                + ((create.stderr or create.stdout or "")[:240])
-            )
-        run = subprocess.run(
-            ["schtasks", "/Run", "/TN", task],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if run.returncode != 0:
-            raise RuntimeError(
-                "Could not start interactive tester task: "
-                + ((run.stderr or run.stdout or "")[:240])
-            )
-
-        # 1) Wait until terminal actually appears (avoid treating "not started yet" as done).
-        appear_deadline = time.time() + 60
-        seen = False
-        while time.time() < appear_deadline:
-            if _terminal_pids(str(terminal)):
-                seen = True
-                break
-            time.sleep(1)
-        if not seen:
-            raise RuntimeError(
-                "Interactive tester task did not start terminal64 — is a user logged on to the desktop?"
-            )
-
-        # 2) Wait until that terminal exits (ShutdownTerminal=1).
-        deadline = time.time() + timeout_s
-        while time.time() < deadline:
-            time.sleep(2)
-            if not _terminal_pids(str(terminal)):
-                time.sleep(1.5)
-                return 0
+        rc = proc.wait(timeout=timeout_s + 30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
         _kill_terminals_for_path(str(terminal))
-        raise RuntimeError("Strategy Tester process did not exit in time")
-    finally:
-        subprocess.run(
-            ["schtasks", "/Delete", "/TN", task, "/F"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        try:
-            wrapper.unlink(missing_ok=True)
-        except OSError:
-            pass
+        raise RuntimeError("Strategy Tester process did not exit in time") from None
+    # Prefer waiting until terminal64 itself is gone (ShutdownTerminal=1).
+    deadline = time.time() + 30
+    while time.time() < deadline and _terminal_pids(str(terminal)):
+        time.sleep(1)
+    return int(rc or 0)
 
 
 def _patch_backtest(
@@ -602,25 +594,20 @@ def run_backtest_job(
             # Existing sync login terminals ignore a second /config launch — kill this portable first.
             _kill_terminals_for_path(str(term))
             started_at = time.time()
-            # Must run on the interactive desktop or MT5 skips writing the HTML report.
+            # Prefer PS Start-Process in this interactive worker session (writes HTML reports).
             try:
                 rc = _launch_tester_interactive(term, cfg_ini, timeout_s=900)
-            except Exception as exc:
-                msg = str(exc)
-                # Only fall back when Scheduled Tasks itself is unavailable.
-                if "Could not create interactive tester task" in msg or "Could not start interactive tester task" in msg:
-                    proc = subprocess.Popen(
-                        [str(term), "/portable", f"/config:{cfg_ini}"],
-                        cwd=str(term.parent),
-                    )
-                    try:
-                        proc.wait(timeout=900)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        raise RuntimeError("Strategy Tester process did not exit in time") from None
-                    rc = proc.returncode if proc.returncode is not None else 0
-                else:
-                    raise
+            except Exception:
+                proc = subprocess.Popen(
+                    [str(term), "/portable", f"/config:{cfg_ini}"],
+                    cwd=str(term.parent),
+                )
+                try:
+                    proc.wait(timeout=900)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise RuntimeError("Strategy Tester process did not exit in time") from None
+                rc = proc.returncode if proc.returncode is not None else 0
 
             if rc not in (0, None):
                 hint = _recent_journal_hint(term.parent, not_before=started_at)
