@@ -124,6 +124,65 @@ def _compile_mq5(metaeditor: Path, mq5: Path, *, portable_cwd: Path, timeout: in
     return ex5
 
 
+def _resolve_symbol(
+    symbol: str,
+    *,
+    terminal_path: str,
+    login: str,
+    password: str,
+    server: str,
+) -> str:
+    """Prefer an exact broker symbol; otherwise pick a close match from the tester account."""
+    wanted = str(symbol or "").strip().upper()
+    if not wanted:
+        return wanted
+    try:
+        import MetaTrader5 as mt5
+    except Exception:
+        return wanted
+
+    term = Path(terminal_path)
+    init_ok = False
+    try:
+        _kill_terminals_for_path(str(term))
+        init_ok = bool(
+            mt5.initialize(
+                path=str(term),
+                login=int(login),
+                password=password,
+                server=server,
+                portable=True,
+                timeout=60000,
+            )
+        )
+        if not init_ok:
+            return wanted
+        names = [s.name for s in (mt5.symbols_get() or [])]
+        exact = next((n for n in names if n.upper() == wanted), None)
+        if exact:
+            return exact
+        # Prefer shorter extras: XAUUSD over XAUUSD247 when user typed XAUUSD
+        prefix = [n for n in names if n.upper().startswith(wanted)]
+        if prefix:
+            prefix.sort(key=lambda n: (len(n), n))
+            return prefix[0]
+        # Cent/micro suffixes common on Exness real: XAUUSDc
+        soft = [n for n in names if n.upper().startswith(wanted.rstrip("C")) and wanted.rstrip("C")]
+        if soft:
+            soft.sort(key=lambda n: (len(n), n))
+            return soft[0]
+        return wanted
+    except Exception:
+        return wanted
+    finally:
+        if init_ok:
+            try:
+                mt5.shutdown()
+            except Exception:
+                pass
+        _kill_terminals_for_path(str(term))
+
+
 def _write_tester_ini(
     path: Path,
     *,
@@ -133,18 +192,29 @@ def _write_tester_ini(
     deposit: float,
     from_date: str,
     to_date: str,
-    report_stem: str,
+    report_path: str,
+    login: str,
+    password: str,
+    server: str,
 ) -> None:
     period = PERIOD_MAP.get(timeframe.upper(), 16385)
+    # [Common] Login is mandatory — without it MT5 exits: "tester not started because the account is not specified".
     body = (
+        "[Common]\r\n"
+        f"Login={login}\r\n"
+        f"Password={password}\r\n"
+        f"Server={server}\r\n"
+        "KeepPrivate=1\r\n"
+        "NewsEnable=0\r\n"
+        "\r\n"
         "[Tester]\r\n"
         f"Expert={expert_rel}\r\n"
         f"Symbol={symbol}\r\n"
         f"Period={period}\r\n"
         "Optimization=0\r\n"
         "Model=1\r\n"
-        "FromDate={0}\r\n"
-        "ToDate={1}\r\n"
+        f"FromDate={_mt_date(from_date)}\r\n"
+        f"ToDate={_mt_date(to_date)}\r\n"
         "ForwardMode=0\r\n"
         f"Deposit={int(deposit)}\r\n"
         "Currency=USD\r\n"
@@ -152,11 +222,62 @@ def _write_tester_ini(
         "Leverage=100\r\n"
         "ExecutionMode=0\r\n"
         "Visual=0\r\n"
-        f"Report={report_stem}\r\n"
+        f"Report={report_path}\r\n"
         "ReplaceReport=1\r\n"
         "ShutdownTerminal=1\r\n"
-    ).format(_mt_date(from_date), _mt_date(to_date))
-    path.write_text(body, encoding="utf-8")
+    )
+    path.write_text(body, encoding="ascii", errors="replace")
+
+
+def _kill_terminals_for_path(terminal_path: str) -> None:
+    """Stop any terminal64 already using this portable so /config:tester.ini is not ignored."""
+    try:
+        from workers.mt5_pipe_client import Mt5PipeClient
+
+        client = Mt5PipeClient()
+        client._path = terminal_path
+        client._kill_terminals(terminal_path)
+        return
+    except Exception:
+        pass
+    # Best-effort fallback scoped by command line when possible
+    try:
+        ps = (
+            "$p='" + terminal_path.replace("'", "''") + "'; "
+            "Get-CimInstance Win32_Process -Filter \"Name='terminal64.exe'\" | "
+            "Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($p.ToLower()) } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        time.sleep(1.5)
+    except Exception:
+        pass
+
+
+def _recent_journal_hint(terminal_dir: Path) -> str:
+    logs = terminal_dir / "logs"
+    if not logs.exists():
+        return ""
+    files = sorted(logs.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for log in files[:2]:
+        try:
+            text = log.read_text(encoding="utf-16", errors="ignore")
+        except OSError:
+            continue
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        for ln in reversed(lines[-80:]):
+            low = ln.lower()
+            if "tester" in low or "account is not specified" in low or "expert" in low:
+                # Drop journal prefixes like "PD  2  18:13:21.268  Tester  ..."
+                parts = ln.split("\t")
+                return (parts[-1] if parts else ln)[:220]
+    return ""
 
 
 def _wait_for_report(candidates: list[Path], timeout_s: int = 900) -> Path:
@@ -244,6 +365,9 @@ def run_backtest_job(
     supabase_url: str,
     service_key: str,
     terminal_path: str,
+    tester_login: str = "",
+    tester_password: str = "",
+    tester_server: str = "",
     redis_client=None,
     lock_key: str | None = None,
     lock_ttl_seconds: int = 1200,
@@ -252,18 +376,39 @@ def run_backtest_job(
     backtest_id = str(job.get("backtest_id") or "")
     user_id = str(job.get("user_id") or "")
     ea_path = str(job.get("ea_storage_path") or "")
-    symbol = str(job.get("symbol") or "").upper()
+    symbol_raw = str(job.get("symbol") or "").upper()
     timeframe = str(job.get("timeframe") or "H1").upper()
     deposit = float(job.get("deposit") or 10000)
     from_date = str(job.get("from_date") or "")
     to_date = str(job.get("to_date") or "")
+    login = str(tester_login or os.environ.get("MT5_TESTER_LOGIN") or os.environ.get("MT5_LOGIN") or "").strip()
+    password = str(
+        tester_password or os.environ.get("MT5_TESTER_PASSWORD") or os.environ.get("MT5_PASSWORD") or ""
+    ).strip()
+    server = str(
+        tester_server or os.environ.get("MT5_TESTER_SERVER") or os.environ.get("MT5_SERVER") or ""
+    ).strip()
 
-    if not all([backtest_id, user_id, ea_path, symbol, from_date, to_date]):
+    if not all([backtest_id, user_id, ea_path, symbol_raw, from_date, to_date]):
         return {"ok": False, "error": "missing_backtest_fields", "backtest_id": backtest_id}
+    if not login or not password or not server:
+        return {
+            "ok": False,
+            "error": "MT5_TESTER_LOGIN/PASSWORD/SERVER (or MT5_LOGIN/*) not configured on the bridge",
+            "backtest_id": backtest_id,
+        }
 
     term = Path(terminal_path)
     if not term.exists():
         return {"ok": False, "error": f"tester terminal missing: {terminal_path}", "backtest_id": backtest_id}
+
+    symbol = _resolve_symbol(
+        symbol_raw,
+        terminal_path=str(term),
+        login=login,
+        password=password,
+        server=server,
+    )
 
     work = Path(os.environ.get("TEMP", r"C:\finhubkh\tmp")) / "finhubkh-backtests" / backtest_id
     if work.exists():
@@ -302,7 +447,9 @@ def run_backtest_job(
 
         expert_rel = f"Finhubkh\\{installed.stem}"
 
+        # Relative name only — absolute Report= paths are ignored by MT5; file lands in the portable root as .htm.
         report_stem = f"finhubkh_{backtest_id[:8]}"
+
         ini = work / "tester.ini"
         _write_tester_ini(
             ini,
@@ -312,7 +459,10 @@ def run_backtest_job(
             deposit=deposit,
             from_date=from_date,
             to_date=to_date,
-            report_stem=report_stem,
+            report_path=report_stem,
+            login=login,
+            password=password,
+            server=server,
         )
 
         # Also copy ini into terminal Config for /config paths that are relative
@@ -321,29 +471,38 @@ def run_backtest_job(
         shutil.copy2(ini, cfg_ini)
 
         def _run():
-            # Kill only this tester path if needed is handled by path-aware client elsewhere;
-            # Strategy Tester wants a fresh start with ShutdownTerminal=1.
+            # Existing sync login terminals ignore a second /config launch — kill this portable first.
+            _kill_terminals_for_path(str(term))
             args = [str(term), "/portable", f"/config:{cfg_ini}"]
             proc = subprocess.Popen(args, cwd=str(term.parent))
-            # Wait for process exit (ShutdownTerminal=1) or timeout
             try:
                 proc.wait(timeout=900)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 raise RuntimeError("Strategy Tester process did not exit in time")
 
+            if proc.returncode not in (0, None):
+                hint = _recent_journal_hint(term.parent)
+                if hint:
+                    raise RuntimeError(f"Strategy Tester exited ({proc.returncode}): {hint}")
+
             candidates = [
                 term.parent / f"{report_stem}.htm",
                 term.parent / f"{report_stem}.html",
+                term.parent / "Tester" / f"{report_stem}.htm",
                 term.parent / "reports" / f"{report_stem}.htm",
-                term.parent / "reports" / f"{report_stem}.html",
                 Path.home() / "AppData" / "Roaming" / "MetaQuotes" / "Terminal" / f"{report_stem}.htm",
             ]
-            # Also scan recent htm under portable folder
             for p in term.parent.rglob(f"{report_stem}.*"):
                 if p.suffix.lower() in (".htm", ".html"):
                     candidates.append(p)
-            return _wait_for_report(candidates, timeout_s=60)
+            try:
+                return _wait_for_report(candidates, timeout_s=90)
+            except RuntimeError:
+                hint = _recent_journal_hint(term.parent)
+                if hint:
+                    raise RuntimeError(f"Strategy Tester timed out — no HTML report produced ({hint})") from None
+                raise
 
         if redis_client is not None and lock_key:
             lock = RedisLock(
@@ -355,13 +514,13 @@ def run_backtest_job(
             if not lock.acquire():
                 raise RuntimeError("mt5_lock_timeout")
             try:
-                report_path = _run()
+                report_file = _run()
             finally:
                 lock.release()
         else:
-            report_path = _run()
+            report_file = _run()
 
-        html_text = report_path.read_text(encoding="utf-8", errors="ignore")
+        html_text = report_file.read_text(encoding="utf-8", errors="ignore")
         if "Strategy Tester Report" not in html_text and "Tester Report" not in html_text:
             # Still try to parse — some builds use localized titles
             pass
@@ -372,16 +531,16 @@ def run_backtest_job(
             )
 
         # Archive report next to work dir for ops
-        archive = work / report_path.name
+        archive = work / report_file.name
         try:
-            shutil.copy2(report_path, archive)
+            shutil.copy2(report_file, archive)
         except OSError:
             pass
 
         payload = {
             "auto_status": "done",
             "auto_error": None,
-            "report_symbol": parsed.get("symbol") or symbol,
+            "report_symbol": parsed.get("symbol") or symbol_raw or symbol,
             "range_from": parsed.get("rangeFrom") or from_date,
             "range_to": parsed.get("rangeTo") or to_date,
             "total_pnl": parsed.get("totalPnl") or 0,

@@ -33,6 +33,20 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("MT5_TESTER_TERMINAL_PATH"),
     )
+    # Demo/live account the Strategy Tester must log into (required — MT5 refuses tester without Login).
+    # Falls back to MT5_LOGIN / MT5_PASSWORD / MT5_SERVER when tester-specific vars are unset.
+    mt5_tester_login: str = Field(
+        default="",
+        validation_alias=AliasChoices("MT5_TESTER_LOGIN", "MT5_LOGIN"),
+    )
+    mt5_tester_password: str = Field(
+        default="",
+        validation_alias=AliasChoices("MT5_TESTER_PASSWORD", "MT5_PASSWORD"),
+    )
+    mt5_tester_server: str = Field(
+        default="",
+        validation_alias=AliasChoices("MT5_TESTER_SERVER", "MT5_SERVER"),
+    )
     # Portable MetaTrader 4 terminal.exe used for investor-password sync.
     mt4_terminal_path: str = ""
     # Optional JSON map (server prefix → terminal.exe). See config/mt4_terminal_map.json.

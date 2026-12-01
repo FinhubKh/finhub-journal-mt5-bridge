@@ -29,6 +29,9 @@ Configuration
     MT5_TESTER_TERMINAL_PATH - optional dedicated portable for Strategy Lab
       auto-backtests (POST /jobs/backtest). Falls back to MT5_TERMINAL_PATH.
       Pre-cache symbol history on that portable (GUI once or cache-brokers.ps1).
+    MT5_TESTER_LOGIN / MT5_TESTER_PASSWORD / MT5_TESTER_SERVER - demo account
+      the tester must log into (MT5 errors with "account is not specified" without
+      these). Falls back to MT5_LOGIN / MT5_PASSWORD / MT5_SERVER.
     WORKER_POOL_SIZE, HISTORY_LOOKBACK_DAYS, HISTORY_BACKFILL_DAYS, etc.
     Tiered sync: first Connect uses HISTORY_LOOKBACK_DAYS; a follow-up job then
     deep-backfills HISTORY_BACKFILL_DAYS once. boot-bridge.ps1 warms every slot
