@@ -8,6 +8,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 
@@ -30,6 +31,29 @@ def _mt_date(ymd: str) -> str:
     return str(ymd).replace("-", ".")
 
 
+def _eq_value(value: str) -> str:
+    return quote(str(value), safe="")
+
+
+def _scrub_ini_files(*paths: Path) -> None:
+    """Remove tester/login ini files that may contain plaintext passwords."""
+    for path in paths:
+        if not path:
+            continue
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _valid_ea_storage_path(user_id: str, backtest_id: str, path: str) -> bool:
+    parts = [p for p in str(path or "").split("/") if p]
+    if len(parts) < 3 or ".." in parts:
+        return False
+    return parts[0] == str(user_id) and parts[1] == str(backtest_id)
+
+
 def _download_ea(
     http: httpx.Client,
     *,
@@ -37,7 +61,11 @@ def _download_ea(
     service_key: str,
     storage_path: str,
     dest: Path,
+    user_id: str,
+    backtest_id: str,
 ) -> Path:
+    if not _valid_ea_storage_path(user_id, backtest_id, storage_path):
+        raise RuntimeError("Invalid EA storage path")
     url = f"{supabase_url.rstrip('/')}/storage/v1/object/strategy-eas/{storage_path}"
     res = http.get(url, headers={"Authorization": f"Bearer {service_key}", "apikey": service_key})
     if res.status_code != 200:
@@ -132,55 +160,16 @@ def _resolve_symbol(
     password: str,
     server: str,
 ) -> str:
-    """Prefer an exact broker symbol; otherwise pick a close match from the tester account."""
-    wanted = str(symbol or "").strip().upper()
-    if not wanted:
-        return wanted
-    try:
-        import MetaTrader5 as mt5
-    except Exception:
-        return wanted
+    """
+    Return the broker symbol for the tester ini.
 
-    term = Path(terminal_path)
-    init_ok = False
-    try:
-        _kill_terminals_for_path(str(term))
-        init_ok = bool(
-            mt5.initialize(
-                path=str(term),
-                login=int(login),
-                password=password,
-                server=server,
-                portable=True,
-                timeout=60000,
-            )
-        )
-        if not init_ok:
-            return wanted
-        names = [s.name for s in (mt5.symbols_get() or [])]
-        exact = next((n for n in names if n.upper() == wanted), None)
-        if exact:
-            return exact
-        # Prefer shorter extras: XAUUSD over XAUUSD247 when user typed XAUUSD
-        prefix = [n for n in names if n.upper().startswith(wanted)]
-        if prefix:
-            prefix.sort(key=lambda n: (len(n), n))
-            return prefix[0]
-        # Cent/micro suffixes common on Exness real: XAUUSDc
-        soft = [n for n in names if n.upper().startswith(wanted.rstrip("C")) and wanted.rstrip("C")]
-        if soft:
-            soft.sort(key=lambda n: (len(n), n))
-            return soft[0]
-        return wanted
-    except Exception:
-        return wanted
-    finally:
-        if init_ok:
-            try:
-                mt5.shutdown()
-            except Exception:
-                pass
-        _kill_terminals_for_path(str(term))
+    Do NOT call mt5.initialize() here — that starts a plain trading terminal, and
+    portable MT5 is single-instance, so the later /config:tester.ini launch is
+    ignored. The Strategy Tester Common login + Symbol= in the ini is enough;
+    Exness trial uses XAUUSD, real often XAUUSDc (UI already picks this).
+    """
+    _ = (terminal_path, login, password, server)  # kept for call-site compat
+    return str(symbol or "").strip()
 
 
 def _write_tester_ini(
@@ -229,6 +218,45 @@ def _write_tester_ini(
     path.write_text(body, encoding="ascii", errors="replace")
 
 
+def _read_tester_html(path: Path) -> str:
+    """MT5 writes Strategy Tester HTML as UTF-16 on Windows; fall back to UTF-8."""
+    raw = path.read_bytes()
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="ignore")
+    # UTF-16 without BOM still common — null bytes between ASCII chars.
+    if b"\x00" in raw[:200]:
+        return raw.decode("utf-16-le", errors="ignore")
+    for enc in ("utf-8", "cp1252"):
+        try:
+            text = raw.decode(enc)
+            if "Strategy Tester" in text or "Tester Report" in text or "<html" in text.lower():
+                return text
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _force_kill_all_terminal64() -> None:
+    """Hard-kill every terminal64.exe — portable MT5 is single-instance and ignores a second /config."""
+    try:
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-Process -Name terminal64 -ErrorAction SilentlyContinue | "
+                "Stop-Process -Force -ErrorAction SilentlyContinue",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except Exception:
+        pass
+    time.sleep(1.5)
+
+
 def _kill_terminals_for_path(terminal_path: str) -> None:
     """Stop any terminal64 already using this portable so /config:tester.ini is not ignored."""
     try:
@@ -237,27 +265,10 @@ def _kill_terminals_for_path(terminal_path: str) -> None:
         client = Mt5PipeClient()
         client._path = terminal_path
         client._kill_terminals(terminal_path)
-        return
     except Exception:
         pass
-    # Best-effort fallback scoped by command line when possible
-    try:
-        ps = (
-            "$p='" + terminal_path.replace("'", "''") + "'; "
-            "Get-CimInstance Win32_Process -Filter \"Name='terminal64.exe'\" | "
-            "Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($p.ToLower()) } | "
-            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-        )
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        time.sleep(1.5)
-    except Exception:
-        pass
+    # Always also force-kill by image name — path matching often misses the live process.
+    _force_kill_all_terminal64()
 
 
 def _terminal_pids(terminal_path: str) -> list[int]:
@@ -335,11 +346,13 @@ def _recent_journal_hint(terminal_dir: Path, *, not_before: float | None = None)
                 for key in (
                     "tester",
                     "account is not specified",
-                    "symbol",
                     "automatic testing",
                     "successfully finished",
                     "didn't start",
                     "did not start",
+                    "expert advisor",
+                    "cannot open",
+                    "no history",
                 )
             ):
                 parts = ln.split("\t")
@@ -359,57 +372,93 @@ def _wait_for_report(candidates: list[Path], timeout_s: int = 900) -> Path:
     raise RuntimeError("Strategy Tester timed out — no HTML report produced")
 
 
-def _launch_tester_interactive(terminal: Path, cfg_ini: Path, timeout_s: int = 900) -> int:
+def _launch_tester_interactive(
+    terminal: Path,
+    cfg_ini: Path,
+    *,
+    timeout_s: int = 900,
+    report_candidates: list[Path] | None = None,
+) -> int:
     """
-    Start terminal64 in the worker's own desktop session and wait for exit.
+    Start terminal64 in the worker's own desktop session and wait for the tester.
 
-    Finhubkh-Bridge-Worker already runs as an interactive (/IT) task, so a nested
-    schtasks /IT often never spawns terminal64. PowerShell Start-Process -Wait in
-    this process is the reliable path for HTML report generation.
+    Do NOT nest `powershell -Command "... /config:C:\\..."` — PowerShell eats the
+    `/config:` switch and MT5 starts as a plain trading terminal (no Tester).
+    Launch via argv list (or a temp -File script) and poll report / live PIDs.
     """
-    term_s = str(terminal).replace("'", "''")
-    cfg_s = str(cfg_ini).replace("'", "''")
-    cwd_s = str(terminal.parent).replace("'", "''")
-    script = (
-        f"Set-Location -LiteralPath '{cwd_s}'; "
-        f"$p = Start-Process -FilePath '{term_s}' "
-        f"-ArgumentList @('/portable','/config:{cfg_s}') "
-        f"-WorkingDirectory '{cwd_s}' -PassThru; "
-        f"if (-not $p) {{ exit 1 }}; "
-        f"$p.WaitForExit({int(timeout_s) * 1000}); "
-        f"if (-not $p.HasExited) {{ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; exit 124 }}; "
-        f"exit $(if ($null -eq $p.ExitCode) {{ 0 }} else {{ $p.ExitCode }})"
-    )
-    # Give MT5 a moment to appear, then ensure we actually spawned it.
-    proc = subprocess.Popen(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+    cfg_ini = Path(cfg_ini)
+    if not cfg_ini.exists():
+        raise RuntimeError(f"tester config missing: {cfg_ini}")
+
+    # Primary: direct CreateProcess from this interactive worker session.
+    subprocess.Popen(
+        [str(terminal), "/portable", f"/config:{cfg_ini}"],
         cwd=str(terminal.parent),
+        close_fds=False,
     )
+
     appear_deadline = time.time() + 45
     seen = False
     while time.time() < appear_deadline:
-        if _terminal_pids(str(terminal)):
+        # Any terminal64 under this portable counts — path matching can lag.
+        if _terminal_pids(str(terminal)) or _any_terminal64():
             seen = True
             break
-        if proc.poll() is not None:
-            break
         time.sleep(1)
-    if not seen and proc.poll() is not None:
+    if not seen:
         raise RuntimeError(
             "Strategy Tester failed to start terminal64 — is the bridge worker running "
             "in an interactive desktop session?"
         )
+
+    deadline = time.time() + timeout_s
+    report_ready_at: float | None = None
+    while time.time() < deadline:
+        if report_candidates:
+            found = False
+            for p in report_candidates:
+                try:
+                    if p.exists() and p.stat().st_size > 200:
+                        found = True
+                        if report_ready_at is None:
+                            report_ready_at = time.time()
+                        elif time.time() - report_ready_at >= 2:
+                            return 0
+                        break
+                except OSError:
+                    pass
+            if not found:
+                report_ready_at = None
+        # Prefer report; also succeed once ShutdownTerminal closes the process.
+        if not _terminal_pids(str(terminal)) and not _any_terminal64():
+            return 0
+        time.sleep(2)
+
+    _kill_terminals_for_path(str(terminal))
+    if report_candidates and any(
+        p.exists() and p.stat().st_size > 200 for p in report_candidates if p
+    ):
+        return 0
+    raise RuntimeError("Strategy Tester process did not exit in time")
+
+
+def _any_terminal64() -> bool:
+    """True if any terminal64.exe is running (portable path match can miss briefly)."""
     try:
-        rc = proc.wait(timeout=timeout_s + 30)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        _kill_terminals_for_path(str(terminal))
-        raise RuntimeError("Strategy Tester process did not exit in time") from None
-    # Prefer waiting until terminal64 itself is gone (ShutdownTerminal=1).
-    deadline = time.time() + 30
-    while time.time() < deadline and _terminal_pids(str(terminal)):
-        time.sleep(1)
-    return int(rc or 0)
+        out = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-Process -Name terminal64 -ErrorAction SilentlyContinue | Measure-Object).Count",
+            ],
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        return int((out or "0").strip() or "0") > 0
+    except Exception:
+        return False
 
 
 def _patch_backtest(
@@ -418,10 +467,12 @@ def _patch_backtest(
     supabase_url: str,
     service_key: str,
     backtest_id: str,
+    user_id: str,
     payload: dict,
 ) -> None:
     res = http.patch(
-        f"{supabase_url}/rest/v1/strategy_backtests?id=eq.{backtest_id}",
+        f"{supabase_url}/rest/v1/strategy_backtests"
+        f"?id=eq.{_eq_value(backtest_id)}&user_id=eq.{_eq_value(user_id)}",
         headers={
             "Authorization": f"Bearer {service_key}",
             "apikey": service_key,
@@ -444,7 +495,7 @@ def _replace_daily(
     daily_rows: list[dict],
 ) -> None:
     http.delete(
-        f"{supabase_url}/rest/v1/strategy_backtest_daily?backtest_id=eq.{backtest_id}",
+        f"{supabase_url}/rest/v1/strategy_backtest_daily?backtest_id=eq.{_eq_value(backtest_id)}",
         headers={"Authorization": f"Bearer {service_key}", "apikey": service_key},
     )
     if not daily_rows:
@@ -535,12 +586,16 @@ def run_backtest_job(
         shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
 
+    ini = work / "tester.ini"
+    cfg_ini = term.parent / "Config" / "finhub_bridge_tester.ini"
+
     try:
         _patch_backtest(
             http,
             supabase_url=supabase_url,
             service_key=service_key,
             backtest_id=backtest_id,
+            user_id=user_id,
             payload={"auto_status": "running", "auto_error": None},
         )
 
@@ -552,6 +607,8 @@ def run_backtest_job(
             service_key=service_key,
             storage_path=ea_path,
             dest=local_ea,
+            user_id=user_id,
+            backtest_id=backtest_id,
         )
 
         # Install into the portable Experts tree first — MetaEditor only resolves
@@ -570,7 +627,6 @@ def run_backtest_job(
         # Relative name only — absolute Report= paths are ignored by MT5; file lands in the portable root as .htm.
         report_stem = f"finhubkh_{backtest_id[:8]}"
 
-        ini = work / "tester.ini"
         _write_tester_ini(
             ini,
             expert_rel=expert_rel,
@@ -586,34 +642,15 @@ def run_backtest_job(
         )
 
         # Also copy ini into terminal Config for /config paths that are relative
-        cfg_ini = term.parent / "Config" / "finhub_bridge_tester.ini"
         cfg_ini.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ini, cfg_ini)
 
         def _run():
-            # Existing sync login terminals ignore a second /config launch — kill this portable first.
-            _kill_terminals_for_path(str(term))
+            # Portable MT5 is single-instance — any leftover trading terminal eats /config.
+            _force_kill_all_terminal64()
+            if _any_terminal64():
+                _force_kill_all_terminal64()
             started_at = time.time()
-            # Prefer PS Start-Process in this interactive worker session (writes HTML reports).
-            try:
-                rc = _launch_tester_interactive(term, cfg_ini, timeout_s=900)
-            except Exception:
-                proc = subprocess.Popen(
-                    [str(term), "/portable", f"/config:{cfg_ini}"],
-                    cwd=str(term.parent),
-                )
-                try:
-                    proc.wait(timeout=900)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    raise RuntimeError("Strategy Tester process did not exit in time") from None
-                rc = proc.returncode if proc.returncode is not None else 0
-
-            if rc not in (0, None):
-                hint = _recent_journal_hint(term.parent, not_before=started_at)
-                if hint:
-                    raise RuntimeError(f"Strategy Tester exited ({rc}): {hint}")
-
             candidates = [
                 term.parent / f"{report_stem}.htm",
                 term.parent / f"{report_stem}.html",
@@ -621,11 +658,24 @@ def run_backtest_job(
                 term.parent / "reports" / f"{report_stem}.htm",
                 Path.home() / "AppData" / "Roaming" / "MetaQuotes" / "Terminal" / f"{report_stem}.htm",
             ]
+
+            rc = _launch_tester_interactive(
+                term,
+                cfg_ini,
+                timeout_s=900,
+                report_candidates=candidates,
+            )
+
+            if rc not in (0, None):
+                hint = _recent_journal_hint(term.parent, not_before=started_at)
+                if hint:
+                    raise RuntimeError(f"Strategy Tester exited ({rc}): {hint}")
+
             for p in term.parent.rglob(f"{report_stem}.*"):
-                if p.suffix.lower() in (".htm", ".html"):
+                if p.suffix.lower() in (".htm", ".html") and p not in candidates:
                     candidates.append(p)
             try:
-                return _wait_for_report(candidates, timeout_s=120)
+                return _wait_for_report(candidates, timeout_s=60)
             except RuntimeError:
                 hint = _recent_journal_hint(term.parent, not_before=started_at)
                 if hint:
@@ -648,7 +698,7 @@ def run_backtest_job(
         else:
             report_file = _run()
 
-        html_text = report_file.read_text(encoding="utf-8", errors="ignore")
+        html_text = _read_tester_html(report_file)
         if "Strategy Tester Report" not in html_text and "Tester Report" not in html_text:
             # Still try to parse — some builds use localized titles
             pass
@@ -691,6 +741,7 @@ def run_backtest_job(
             supabase_url=supabase_url,
             service_key=service_key,
             backtest_id=backtest_id,
+            user_id=user_id,
             payload=payload,
         )
         _replace_daily(
@@ -706,7 +757,7 @@ def run_backtest_job(
             "backtest_id": backtest_id,
             "trade_count": payload["trade_count"],
             "total_pnl": payload["total_pnl"],
-            "report": str(report_path),
+            "report": str(report_file),
         }
     except Exception as exc:
         try:
@@ -715,8 +766,11 @@ def run_backtest_job(
                 supabase_url=supabase_url,
                 service_key=service_key,
                 backtest_id=backtest_id,
+                user_id=user_id,
                 payload={"auto_status": "error", "auto_error": str(exc)[:500]},
             )
         except Exception:
             pass
         return {"ok": False, "error": str(exc)[:500], "backtest_id": backtest_id}
+    finally:
+        _scrub_ini_files(ini, cfg_ini)

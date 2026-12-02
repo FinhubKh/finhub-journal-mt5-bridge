@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.auth import token_ok
 from jobqueue.redis_lock import lock_held
@@ -23,18 +23,15 @@ router = APIRouter()
 
 
 class SyncJobBody(BaseModel):
+    """Workers load credentials from Supabase — never accept passwords on the wire."""
+
+    model_config = ConfigDict(extra="forbid")
     trading_account_id: str = Field(min_length=1)
-    # Optional legacy fields — ignored for storage; workers load creds from Supabase.
-    login: str | None = None
-    password: str | None = None
-    server: str | None = None
 
 
 class VerifyJobBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     trading_account_id: str = Field(min_length=1)
-    login: str | None = None
-    password: str | None = None
-    server: str | None = None
 
 
 class BacktestJobBody(BaseModel):
@@ -46,6 +43,16 @@ class BacktestJobBody(BaseModel):
     deposit: float = 10000
     from_date: str = Field(min_length=8)
     to_date: str = Field(min_length=8)
+
+
+def _valid_ea_storage_path(user_id: str, backtest_id: str, path: str) -> bool:
+    """EA objects must live under {user_id}/{backtest_id}/… with no traversal."""
+    parts = [p for p in str(path or "").split("/") if p]
+    if len(parts) < 3:
+        return False
+    if ".." in parts:
+        return False
+    return parts[0] == str(user_id) and parts[1] == str(backtest_id)
 
 
 def _workers_alive(redis_client, heartbeat_key: str) -> bool | None:
@@ -204,6 +211,29 @@ def _mark_job_queued(
 
 @router.get("/health")
 def health(request: Request, response: Response):
+    """Public liveness probe — no Redis/queue/path details (CI + Cloudflare)."""
+    redis_ok = True
+    try:
+        request.app.state.redis.ping()
+    except Exception:
+        redis_ok = False
+    if not redis_ok:
+        response.status_code = 503
+    return {
+        "ok": redis_ok,
+        "time": datetime.now(timezone.utc).isoformat(),
+        "service": "finhubkh-mt5-bridge",
+    }
+
+
+@router.get("/health/detail")
+def health_detail(
+    request: Request,
+    response: Response,
+    x_bridge_token: str | None = Header(default=None),
+):
+    """Authenticated ops status (queue depth, locks, worker heartbeat)."""
+    _require_bridge_token(request, x_bridge_token)
     status = _system_status(request)
     if not status["ok"]:
         response.status_code = 503
@@ -214,12 +244,9 @@ def health(request: Request, response: Response):
 def root(
     request: Request,
     x_bridge_token: str | None = Header(default=None),
-    token: str | None = None,
 ):
-    settings = request.app.state.settings
-    provided = x_bridge_token or token or ""
-    if not token_ok(provided, settings.bridge_service_token):
-        raise HTTPException(status_code=401, detail="Invalid bridge token")
+    # Header only — never accept ?token= (leaks into logs / Referer).
+    _require_bridge_token(request, x_bridge_token)
     return _render_dashboard(_system_status(request))
 
 
@@ -288,6 +315,8 @@ def create_backtest_job(
 ):
     """Queue an MT5 Strategy Tester run for Strategy Lab (no investor login)."""
     _require_bridge_token(request, x_bridge_token)
+    if not _valid_ea_storage_path(body.user_id, body.backtest_id, body.ea_storage_path):
+        raise HTTPException(status_code=400, detail="Invalid ea_storage_path")
     settings = request.app.state.settings
     payload = {
         "job_type": "backtest",

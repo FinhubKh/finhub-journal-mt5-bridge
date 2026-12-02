@@ -71,13 +71,33 @@ def _find_setting(tables: list[list[list[str]]], key: str) -> str | None:
 
 
 def _deals_table(tables: list[list[list[str]]]) -> list[list[str]] | None:
+    """
+    Find the Deals grid inside MT5 HTML.
+
+    Newer builds put Orders + Deals in one giant <table>; the Deals header is a
+    mid-table row (Time / Deal / Symbol / Type / …), not table[0].
+    """
     for table in tables:
         if not table:
             continue
-        header = [c.lower() for c in table[0]]
-        joined = " ".join(header)
-        if "time" in joined and ("profit" in joined or "deal" in joined) and len(table) > 1:
+        # Fast path: first row is already the deals header.
+        header0 = [c.lower() for c in table[0]]
+        joined0 = " ".join(header0)
+        if "time" in joined0 and ("profit" in joined0 or "deal" in joined0) and len(table) > 1:
             return table
+        # Scan for a mid-table Deals header row.
+        for i, row in enumerate(table):
+            if i == 0:
+                continue
+            header = [c.lower() for c in row]
+            joined = " ".join(header)
+            if (
+                "time" in joined
+                and "deal" in joined
+                and ("profit" in joined or "direction" in joined)
+                and i + 1 < len(table)
+            ):
+                return table[i:]
     return None
 
 

@@ -297,6 +297,16 @@ class MetaTrader4Adapter:
             )
         return raw
 
+    def _scrub_login_ini(self) -> None:
+        if not self._terminal_path:
+            return
+        path = Path(self._terminal_path).resolve().parent / "config" / "login.ini"
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+
     def shutdown(self, force: bool = True):
         self._clear_ipc()
         self._session_ready = False
@@ -317,6 +327,7 @@ class MetaTrader4Adapter:
             except Exception:
                 pass
         self._kill_stale_terminals()
+        self._scrub_login_ini()
 
     def _verify_payload(self) -> dict:
         return {

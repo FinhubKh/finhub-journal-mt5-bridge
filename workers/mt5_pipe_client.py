@@ -547,6 +547,17 @@ class Mt5PipeClient:
             self._set_error(-1, str(e))
             return None
 
+    def _scrub_login_ini(self, path: str | None = None) -> None:
+        terminal = path or ""
+        if not terminal:
+            return
+        ini = Path(terminal).parent / "Config" / "finhub_bridge_login.ini"
+        try:
+            if ini.is_file():
+                ini.unlink()
+        except OSError:
+            pass
+
     def shutdown(self):
         if self._handle:
             try:
@@ -622,11 +633,13 @@ class MetaTrader5PipeAdapter:
     def shutdown(self, force: bool = True):
         if not force:
             return
+        path = self._path
         self._session_ready = False
         self._login = None
         self._password = None
         self._server = None
         self._path = ""
+        self._client._scrub_login_ini(path)
         self._client.shutdown()
 
     def history_deals(self, date_from, date_to, on_chunk: Callable | None = None) -> list[dict]:

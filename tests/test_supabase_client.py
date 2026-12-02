@@ -4,12 +4,21 @@ import httpx
 
 from workers.supabase_client import (
     account_has_cashflows,
+    eq_value,
     record_sync_error,
     resolve_pnl_usd,
     trades_to_rows,
     upsert_cashflows,
     upsert_trades,
 )
+
+
+def test_eq_value_encodes_filter_injection_chars():
+    assert eq_value("a1") == "a1"
+    encoded = eq_value("x&or=(id.eq.1)")
+    assert "&" not in encoded
+    assert encoded.startswith("x")
+    assert "%26" in encoded
 
 
 def test_trades_to_rows_maps_cent_pnl():
@@ -101,6 +110,69 @@ def test_upsert_trades_writes_db_and_status():
     trade_posts = [u for m, u in seen["urls"] if m == "POST" and "/trades" in u]
     assert trade_posts and "on_conflict=account_id,ticket" in trade_posts[0]
     assert any("return=minimal" in p for p in seen["prefer"])
+
+
+def test_upsert_trades_writes_each_row_once_when_mixed_r():
+    """Rows with R and without R are homogeneous batches — no double upsert."""
+    seen = {"trade_tickets": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/trading_accounts"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "acct-1",
+                        "user_id": "user-1",
+                        "name": "Live",
+                        "pnl_denomination": "usd",
+                    }
+                ],
+            )
+        if request.url.path.endswith("/trades"):
+            body = json.loads(request.content.decode())
+            seen["trade_tickets"].extend(row["ticket"] for row in body)
+            return httpx.Response(201, json=[])
+        if request.url.path.endswith("/investor_credentials"):
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    upsert_trades(
+        client,
+        supabase_url="https://example.supabase.co",
+        service_key="svc",
+        trading_account_id="acct-1",
+        trades=[
+            {
+                "ticket": 1,
+                "symbol": "EURUSD",
+                "direction": "buy",
+                "entry_price": 1,
+                "exit_price": 2,
+                "lot_size": 0.1,
+                "pnl_usd": 5,
+                "pnl_raw": 5,
+                "r_value": 0,
+                "open_time": "2026-01-01T10:00:00Z",
+                "close_time": "2026-01-01T11:00:00Z",
+            },
+            {
+                "ticket": 2,
+                "symbol": "EURUSD",
+                "direction": "sell",
+                "entry_price": 1.2,
+                "exit_price": 1.1,
+                "lot_size": 0.1,
+                "pnl_usd": 10,
+                "pnl_raw": 10,
+                "r_value": 2.0,
+                "open_time": "2026-01-01T10:00:00Z",
+                "close_time": "2026-01-01T11:00:00Z",
+            },
+        ],
+    )
+    assert sorted(seen["trade_tickets"]) == [1, 2]
 
 
 def test_upsert_trades_chunks_large_batches():

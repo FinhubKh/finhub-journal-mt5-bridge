@@ -1,6 +1,12 @@
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import httpx
+
+
+def eq_value(value: str | int) -> str:
+    """Percent-encode a PostgREST `eq.` filter value (blocks filter injection)."""
+    return quote(str(value), safe="")
 
 
 def supabase_headers(service_key: str, extra: dict | None = None) -> dict:
@@ -86,7 +92,7 @@ def fetch_investor_credentials(
     url = (
         f"{supabase_url.rstrip('/')}/rest/v1/investor_credentials"
         f"?select=last_synced_at,cashflow_backfill_done_at,broker_server,login,encrypted_password"
-        f"&trading_account_id=eq.{trading_account_id}&limit=1"
+        f"&trading_account_id=eq.{eq_value(trading_account_id)}&limit=1"
     )
     res = client.get(url, headers=supabase_headers(service_key), timeout=30.0)
     res.raise_for_status()
@@ -99,7 +105,7 @@ def account_has_cashflows(
 ) -> bool:
     url = (
         f"{supabase_url.rstrip('/')}/rest/v1/account_cashflows"
-        f"?select=id&account_id=eq.{trading_account_id}&limit=1"
+        f"?select=id&account_id=eq.{eq_value(trading_account_id)}&limit=1"
     )
     try:
         res = client.get(url, headers=supabase_headers(service_key), timeout=30.0)
@@ -117,7 +123,7 @@ def fetch_trading_account(
     url = (
         f"{supabase_url.rstrip('/')}/rest/v1/trading_accounts"
         f"?select=id,user_id,name,pnl_denomination,platform"
-        f"&id=eq.{trading_account_id}&limit=1"
+        f"&id=eq.{eq_value(trading_account_id)}&limit=1"
     )
     res = client.get(url, headers=supabase_headers(service_key), timeout=30.0)
     res.raise_for_status()
@@ -175,11 +181,12 @@ def upsert_trades(
 
     rows = trades_to_rows(trades, account["user_id"], account, "investor_bridge")
     url = f"{supabase_url.rstrip('/')}/rest/v1/trades?on_conflict=account_id,ticket"
-    without_r = [{k: v for k, v in row.items() if k != "r_value"} for row in rows]
+    # One write per trade. Split shapes so PostgREST does not null out omitted
+    # r_value when a batch mixes keys (preserves user-edited R when bridge has none).
+    plain = [row for row in rows if "r_value" not in row]
     with_r = [row for row in rows if "r_value" in row]
-    _post_upsert(client, url=url, service_key=service_key, rows=without_r)
-    if with_r:
-        _post_upsert(client, url=url, service_key=service_key, rows=with_r)
+    _post_upsert(client, url=url, service_key=service_key, rows=plain)
+    _post_upsert(client, url=url, service_key=service_key, rows=with_r)
 
     synced_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     _patch_investor_credentials(
@@ -306,7 +313,7 @@ def _patch_investor_credentials(
         body["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     url = (
         f"{supabase_url.rstrip('/')}/rest/v1/investor_credentials"
-        f"?trading_account_id=eq.{trading_account_id}"
+        f"?trading_account_id=eq.{eq_value(trading_account_id)}"
     )
     res = client.patch(
         url,

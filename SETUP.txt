@@ -156,9 +156,11 @@ Security notes
   - Job queue payloads do NOT contain investor passwords (workers decrypt from
     Supabase using INVESTOR_CRED_ENCRYPTION_KEY — same key as the journal).
   - BRIDGE_SERVICE_TOKEN must match the journal; never commit .env.
-  - Dashboard at / requires the bridge token (?token= or x-bridge-token).
+  - Dashboard at / and GET /health/detail require x-bridge-token (header only; no ?token=).
+  - Public GET /health returns only {ok,time,service} — use /health/detail for queue/lock diagnostics.
   - Public reachability is via Cloudflare Tunnel to yourmom; private ops use Tailscale.
   - Prefer binding API 8788 to localhost + Tailscale; do not expose it on the public internet.
+  - POST /jobs/backtest rejects ea_storage_path that is not {user_id}/{backtest_id}/….
 
 Delivery semantics
   - Claimed jobs move to a processing list with metadata; workers ack on finish.

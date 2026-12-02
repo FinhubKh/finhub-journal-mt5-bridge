@@ -91,13 +91,31 @@ def test_health():
     assert res.status_code == 200
     body = res.json()
     assert body["ok"] is True
+    assert body["service"] == "finhubkh-mt5-bridge"
+    assert "time" in body
+    # Public probe must not leak queue/lock paths.
+    assert "redis" not in body
+    assert "queue" not in body
+    assert "terminal_locks" not in body
+
+
+def test_health_detail_requires_token():
+    app = create_app(
+        redis_client=FakeRedis(),
+        settings_overrides={
+            "bridge_service_token": "tok",
+            "redis_queue_key": "q",
+        },
+    )
+    client = TestClient(app)
+    assert client.get("/health/detail").status_code == 401
+    res = client.get("/health/detail", headers={"x-bridge-token": "tok"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
     assert body["redis"] == {"ok": True, "error": None}
     assert body["queue"]["pending_jobs"] == 0
-    assert body["queue"]["pending_accounts"] == 0
-    assert body["mt5_lock_held"] is False
-    assert "workers_alive" in body
     assert "terminal_locks" in body
-    assert "mt5_slots" in body["terminal_locks"]
 
 
 def test_health_reports_down_when_redis_unreachable():
@@ -113,7 +131,7 @@ def test_health_reports_down_when_redis_unreachable():
     assert res.status_code == 503
     body = res.json()
     assert body["ok"] is False
-    assert body["redis"]["error"] == "boom"
+    assert "redis" not in body
 
 
 def test_root_requires_token():
@@ -172,7 +190,7 @@ def test_jobs_sync_enqueues_without_password():
     res = client.post(
         "/jobs/sync",
         headers={"x-bridge-token": "tok"},
-        json={"trading_account_id": "a1", "login": "1", "password": "p", "server": "S"},
+        json={"trading_account_id": "a1"},
     )
     assert res.status_code == 202
     body = res.json()
@@ -185,6 +203,23 @@ def test_jobs_sync_enqueues_without_password():
     pending = fake.kv[f"q:result:{body['job_id']}"]
     assert '"pending"' in pending
     assert '"queue_ahead": 0' in pending or '"queue_ahead":0' in pending
+
+
+def test_jobs_sync_rejects_legacy_password_fields():
+    app = create_app(
+        redis_client=FakeRedis(),
+        settings_overrides={
+            "bridge_service_token": "tok",
+            "redis_queue_key": "q",
+        },
+    )
+    client = TestClient(app)
+    res = client.post(
+        "/jobs/sync",
+        headers={"x-bridge-token": "tok"},
+        json={"trading_account_id": "a1", "login": "1", "password": "p", "server": "S"},
+    )
+    assert res.status_code == 422
 
 
 def test_jobs_sync_reports_queue_ahead_for_second_job():
@@ -268,3 +303,58 @@ def test_jobs_result_404_when_unknown():
     client = TestClient(app)
     res = client.get("/jobs/missing/result", headers={"x-bridge-token": "tok"})
     assert res.status_code == 404
+
+
+def test_root_ignores_query_token():
+    app = create_app(
+        redis_client=FakeRedis(),
+        settings_overrides={
+            "bridge_service_token": "tok",
+            "redis_queue_key": "q",
+        },
+    )
+    client = TestClient(app)
+    assert client.get("/?token=tok").status_code == 401
+
+
+def test_jobs_backtest_rejects_invalid_ea_path():
+    app = create_app(
+        redis_client=FakeRedis(),
+        settings_overrides={
+            "bridge_service_token": "tok",
+            "redis_queue_key": "q",
+        },
+    )
+    client = TestClient(app)
+    res = client.post(
+        "/jobs/backtest",
+        headers={"x-bridge-token": "tok"},
+        json={
+            "backtest_id": "bt-1",
+            "user_id": "user-1",
+            "ea_storage_path": "other-user/bt-1/ea.ex5",
+            "symbol": "EURUSD",
+            "timeframe": "H1",
+            "deposit": 10000,
+            "from_date": "2024-01-01",
+            "to_date": "2024-02-01",
+        },
+    )
+    assert res.status_code == 400
+
+    ok = client.post(
+        "/jobs/backtest",
+        headers={"x-bridge-token": "tok"},
+        json={
+            "backtest_id": "bt-1",
+            "user_id": "user-1",
+            "ea_storage_path": "user-1/bt-1/ea.ex5",
+            "symbol": "EURUSD",
+            "timeframe": "H1",
+            "deposit": 10000,
+            "from_date": "2024-01-01",
+            "to_date": "2024-02-01",
+        },
+    )
+    assert ok.status_code == 202
+    assert ok.json()["job_id"]
