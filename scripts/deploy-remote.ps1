@@ -101,11 +101,20 @@ function Restart-NamedTask([string]$Name) {
     Log ("WARNING: scheduled task $Name missing")
     return $false
   }
+  if ($task.State -eq "Disabled") {
+    Log ("WARNING: scheduled task $Name is disabled")
+    return $false
+  }
   Log "Restarting scheduled task $Name"
-  Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 1
-  Start-ScheduledTask -TaskName $Name
-  return $true
+  try {
+    Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+    Start-ScheduledTask -TaskName $Name -ErrorAction Stop
+    return $true
+  } catch {
+    Log ("WARNING: could not start scheduled task ${Name}: {0}" -f $_.Exception.Message)
+    return $false
+  }
 }
 
 function Start-DetachedProcess([string]$Exe, [string]$ArgLine, [string]$Cwd) {
