@@ -273,7 +273,7 @@ def _kill_terminals_for_path(terminal_path: str) -> None:
 
 def _terminal_pids(terminal_path: str) -> list[int]:
     """PIDs for this portable terminal64 (tolerant of doubled-backslash .env paths)."""
-    from workers.terminal_process import cmdline_refers_to_exe, normalize_exe_path
+    from workers.terminal_process import cmdline_refers_to_exe, normalize_exe_path, terminal_pid_query
 
     pids: list[int] = []
     try:
@@ -289,12 +289,8 @@ def _terminal_pids(terminal_path: str) -> list[int]:
 
     # Fallback: scan all terminal64.exe and match normalized path / parent folder.
     try:
-        ps = (
-            "Get-CimInstance Win32_Process -Filter \"Name = 'terminal64.exe'\" | "
-            "ForEach-Object { '{0}`t{1}' -f $_.ProcessId, $_.CommandLine }"
-        )
         out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", ps],
+            ["powershell", "-NoProfile", "-Command", terminal_pid_query()],
             text=True,
             errors="replace",
             timeout=15,

@@ -378,24 +378,17 @@ class MetaTrader4Adapter:
         # falsely treat a different broker install as a warm session.
         target = str(Path(self._terminal_path).resolve()) if self._terminal_path else ""
         try:
+            from workers.terminal_process import executable_paths_query, parse_executable_paths
+
+            # PowerShell, not WMIC: WMIC was removed by the 2026-12-01 Windows update.
             out = subprocess.run(
-                [
-                    "wmic",
-                    "process",
-                    "where",
-                    "name='terminal.exe'",
-                    "get",
-                    "ExecutablePath",
-                    "/FORMAT:LIST",
-                ],
+                ["powershell", "-NoProfile", "-Command", executable_paths_query("terminal.exe")],
                 capture_output=True,
                 text=True,
-                check=False,
+                check=True,
+                timeout=15,
             )
-            paths = []
-            for line in (out.stdout or "").splitlines():
-                if line.lower().startswith("executablepath="):
-                    paths.append(line.split("=", 1)[1].strip())
+            paths = parse_executable_paths(out.stdout)
             if target:
                 target_norm = target.replace("/", "\\").lower()
                 for p in paths:

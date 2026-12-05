@@ -61,14 +61,34 @@ def parse_wmic_csv_pids(csv_text: str, exe_path: str) -> list[int]:
     return pids
 
 
+def terminal_pid_query(image_name: str = "terminal64.exe") -> str:
+    """PowerShell that prints `pid<TAB>commandline` for every process with this image name.
+
+    The tab is built with [char]9: a backtick-t inside a *single-quoted* PowerShell string is
+    left as the two characters "`t", which is what the old query printed. That went unnoticed
+    while the WMIC fallback worked; Windows removed WMIC on 2026-12-01 and account switching
+    broke (the terminal was never found, so it was never restarted).
+    """
+    return (
+        f"Get-CimInstance Win32_Process -Filter \"Name = '{image_name}'\" | "
+        "ForEach-Object { [string]$_.ProcessId + [char]9 + $_.CommandLine }"
+    )
+
+
 def parse_pid_cmdline_table(text: str, exe_path: str) -> list[int]:
-    """Parse lines of `pid<TAB>commandline` (PowerShell export)."""
+    """Parse lines of `pid<TAB>commandline` (PowerShell export).
+
+    Also accepts a literal "`t" separator, as printed by the pre-2026-12-05 query.
+    """
     pids: list[int] = []
     for raw in (text or "").splitlines():
         line = raw.strip()
-        if not line or "\t" not in line:
+        if "\t" in line:
+            pid_s, cmdline = line.split("\t", 1)
+        elif "`t" in line:
+            pid_s, cmdline = line.split("`t", 1)
+        else:
             continue
-        pid_s, cmdline = line.split("\t", 1)
         if not cmdline_refers_to_exe(cmdline, exe_path):
             continue
         try:
@@ -76,3 +96,18 @@ def parse_pid_cmdline_table(text: str, exe_path: str) -> list[int]:
         except ValueError:
             continue
     return pids
+
+
+def executable_paths_query(image_name: str) -> str:
+    """PowerShell that prints the ExecutablePath of every process with this image name, one per
+    line. Replaces `wmic ... get ExecutablePath`: WMIC was removed by the 2026-12-01 Windows
+    update on the bridge PC."""
+    return (
+        f"Get-CimInstance Win32_Process -Filter \"Name = '{image_name}'\" | "
+        "ForEach-Object { $_.ExecutablePath }"
+    )
+
+
+def parse_executable_paths(text: str) -> list[str]:
+    """Non-empty lines of executable_paths_query output."""
+    return [line.strip() for line in (text or "").splitlines() if line.strip()]

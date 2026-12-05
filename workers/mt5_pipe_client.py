@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from workers.terminal_process import parse_pid_cmdline_table, parse_wmic_csv_pids
+from workers.terminal_process import parse_pid_cmdline_table, parse_wmic_csv_pids, terminal_pid_query
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -129,12 +129,8 @@ class Mt5PipeClient:
             return []
         # Prefer PowerShell (wmic is deprecated on newer Windows Server).
         try:
-            ps = (
-                "Get-CimInstance Win32_Process -Filter \"Name = 'terminal64.exe'\" | "
-                "ForEach-Object { '{0}`t{1}' -f $_.ProcessId, $_.CommandLine }"
-            )
             out = subprocess.check_output(
-                ["powershell", "-NoProfile", "-Command", ps],
+                ["powershell", "-NoProfile", "-Command", terminal_pid_query()],
                 text=True,
                 errors="replace",
                 timeout=15,

@@ -3,6 +3,9 @@ from workers.terminal_process import (
     normalize_exe_path,
     parse_pid_cmdline_table,
     parse_wmic_csv_pids,
+    terminal_pid_query,
+    executable_paths_query,
+    parse_executable_paths,
 )
 
 
@@ -38,3 +41,31 @@ def test_parse_wmic_csv_pids():
         'DESKTOP,"C:\\other\\terminal64.exe",77\n'
     )
     assert parse_wmic_csv_pids(csv, slot) == [5522]
+
+
+def test_parse_pid_cmdline_table_accepts_real_powershell_output():
+    # Captured on the bridge PC on 2026-12-05: a backtick-t inside a single-quoted PowerShell
+    # string is NOT a tab, so the old query printed a literal "`t". With WMIC removed by the
+    # 2026-12-01 Windows update there was no fallback, the lookup returned [], the account-switch
+    # kill was skipped, and every sync for another account failed with "Authorization failed".
+    slot = r"C:\finhubkh\mt5-portable\terminal64.exe"
+    text = (
+        '39544`t"C:\\Users\\bunkh\\OneDrive\\Desktop\\MT5\\MT5.1\\MetaTrader 5\\terminal64.exe" /skipupdate:A45\n'
+        "14808`tC:\\finhubkh\\mt5-portable\\terminal64.exe /portable /config:C:\\finhubkh\\mt5-portable\\Config\\finhub_bridge_login.ini\n"
+    )
+    assert parse_pid_cmdline_table(text, slot) == [14808]
+
+
+def test_terminal_pid_query_emits_a_real_tab():
+    # The separator must be built with [char]9; a backtick escape only works in double quotes.
+    query = terminal_pid_query()
+    assert "[char]9" in query
+    assert "`t" not in query
+    assert "terminal64.exe" in query
+
+
+def test_executable_paths_query_and_parse():
+    query = executable_paths_query("terminal.exe")
+    assert "Name = 'terminal.exe'" in query and "ExecutablePath" in query and "wmic" not in query.lower()
+    out = "C:\\finhubkh\\mt4-a\\terminal.exe\r\n\r\nC:\\Program Files\\MT4\\terminal.exe\r\n"
+    assert parse_executable_paths(out) == [r"C:\finhubkh\mt4-a\terminal.exe", r"C:\Program Files\MT4\terminal.exe"]
