@@ -102,3 +102,109 @@ def test_job_pulse_gives_up_after_max_seconds(monkeypatch):
     with run_worker._JobPulse(_R(), "hb", 60, "2", max_seconds=0):
         _time.sleep(0.06)
     assert len(beats) == 2  # only the initial touch (shared + per-worker key)
+
+
+class _QueueRedis:
+    """Just enough Redis for set_job_result + ack_job."""
+
+    def __init__(self, processing):
+        self.kv = {}
+        self.lists = {"q:processing": list(processing)}
+        self.hashes = {"q:processing_meta": {"j1": "{}"}}
+
+    def setex(self, key, _ttl, value):
+        self.kv[key] = value
+
+    def get(self, key):
+        return self.kv.get(key)
+
+    def lrem(self, key, _count, value):
+        items = self.lists.get(key, [])
+        if value in items:
+            items.remove(value)
+            return 1
+        return 0
+
+    def lrange(self, key, _start, _end):
+        return list(self.lists.get(key, []))
+
+    def hdel(self, key, field):
+        self.hashes.get(key, {}).pop(field, None)
+
+
+class _Settings:
+    redis_queue_key = "q"
+    supabase_url = "https://sb.example"
+    supabase_service_role_key = "svc"
+    mt4_terminal_path = ""
+    mt4_terminal_map_path = ""
+    mt4_lock_key = "mt4lock"
+    mt5_terminal_path = "C:/mt5/terminal64.exe"
+    mt5_terminal_map_path = ""
+    mt5_lock_key = "mt5lock"
+
+
+class _Log:
+    def __init__(self):
+        self.errors = []
+
+    def exception(self, msg, *args):
+        self.errors.append(msg % args)
+
+
+def test_pick_job_terminal_mt4_without_terminal_raises_not_configured():
+    import pytest
+
+    from workers.run_worker import TerminalNotConfigured, pick_job_terminal
+
+    with pytest.raises(TerminalNotConfigured):
+        pick_job_terminal({"server": "Blackwell-Live"}, "mt4", _Settings(), redis_client=None)
+
+
+def test_fail_job_records_error_and_acks_so_worker_does_not_crash_loop():
+    import json
+
+    import httpx
+
+    from jobqueue.redis_queue import get_job_result
+    from workers.run_worker import MT4_NOT_CONFIGURED, fail_job
+
+    patches = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        patches.append((request.method, json.loads(request.content or b"{}")))
+        return httpx.Response(204)
+
+    marker = json.dumps({"job_id": "j1", "trading_account_id": "acct-1", "job_type": "sync"})
+    redis = _QueueRedis([marker])
+    job = {"job_id": "j1", "trading_account_id": "acct-1", "job_type": "sync", "platform": "mt4"}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        fail_job(redis, http, _Settings(), job, job_type="sync", error=MT4_NOT_CONFIGURED, log=_Log())
+
+    assert redis.lists["q:processing"] == []  # acked: not requeued on the next start
+    assert "j1" not in redis.hashes["q:processing_meta"]
+    assert get_job_result(redis, "q", "j1") == {
+        "status": "done",
+        "ok": False,
+        "trading_account_id": "acct-1",
+        "error": MT4_NOT_CONFIGURED,
+    }
+    assert patches and patches[0][1]["last_sync_error"] == MT4_NOT_CONFIGURED
+
+
+def test_fail_job_verify_skips_account_error_but_still_acks():
+    import json
+
+    import httpx
+
+    from workers.run_worker import fail_job
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("verify failures must not touch the account")
+
+    marker = json.dumps({"job_id": "j1", "trading_account_id": "acct-1", "job_type": "verify"})
+    redis = _QueueRedis([marker])
+    job = {"job_id": "j1", "trading_account_id": "acct-1", "job_type": "verify"}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        fail_job(redis, http, _Settings(), job, job_type="verify", error="x", log=_Log())
+    assert redis.lists["q:processing"] == []

@@ -72,6 +72,72 @@ class _JobPulse:
         return False
 
 
+MT4_NOT_CONFIGURED = "MT4 sync is not available on this bridge: no MT4 terminal is configured"
+
+
+class TerminalNotConfigured(RuntimeError):
+    """The bridge has no terminal for this job's platform."""
+
+
+def pick_job_terminal(job: dict, platform: str, settings, redis_client) -> str:
+    """Terminal path for a job; raises TerminalNotConfigured when the platform has none."""
+    if platform == "mt4":
+        if not settings.mt4_terminal_path and not settings.mt4_terminal_map_path:
+            raise TerminalNotConfigured(MT4_NOT_CONFIGURED)
+        path = pick_terminal_path(
+            str(job.get("server") or ""),
+            platform="mt4",
+            default_path=settings.mt4_terminal_path,
+            map_path=settings.mt4_terminal_map_path or None,
+            redis_client=redis_client,
+            fallback_lock_key=settings.mt4_lock_key,
+            login=job.get("login"),
+        )
+        if not path:
+            raise TerminalNotConfigured(MT4_NOT_CONFIGURED)
+        return path
+    return pick_terminal_path(
+        str(job.get("server") or ""),
+        platform="mt5",
+        default_path=settings.mt5_terminal_path,
+        map_path=settings.mt5_terminal_map_path or None,
+        redis_client=redis_client,
+        fallback_lock_key=settings.mt5_lock_key,
+        login=job.get("login"),
+    )
+
+
+def fail_job(redis_client, http, settings, job: dict, *, job_type: str, error: str, log) -> None:
+    """Finish a job as failed without running it, so a bad job can't crash the worker.
+
+    Stores the failed result, records the error on the account (not for verify), and acks.
+    """
+    from jobqueue.redis_queue import set_job_result
+
+    account_id = job.get("trading_account_id")
+    try:
+        if job.get("job_id"):
+            set_job_result(
+                redis_client,
+                settings.redis_queue_key,
+                job["job_id"],
+                {"status": "done", "ok": False, "trading_account_id": account_id, "error": error},
+            )
+        if account_id and job_type != "verify":
+            try:
+                record_sync_error(
+                    http,
+                    supabase_url=settings.supabase_url,
+                    service_key=settings.supabase_service_role_key,
+                    trading_account_id=str(account_id),
+                    error=error,
+                )
+            except Exception:
+                log.exception("Failed recording sync error account=%s", account_id)
+    finally:
+        ack_job(redis_client, settings.redis_queue_key, job)
+
+
 def _enqueue_deep_backfill(redis_client, queue_key: str, *, trading_account_id: str, platform: str, log) -> None:
     """Queue the deep history pass behind user-facing syncs (normal rpush priority)."""
     try:
@@ -242,50 +308,22 @@ def main() -> None:
                 )
             except CredentialsError as exc:
                 log.warning("Credentials resolve failed account=%s error=%s", account_id, exc)
-                from jobqueue.redis_queue import set_job_result
-
-                if job.get("job_id"):
-                    set_job_result(
-                        client,
-                        settings.redis_queue_key,
-                        job["job_id"],
-                        {
-                            "status": "done",
-                            "ok": False,
-                            "trading_account_id": account_id,
-                            "error": str(exc),
-                        },
-                    )
-                if account_id and job_type != "verify":
-                    try:
-                        record_sync_error(
-                            http,
-                            supabase_url=settings.supabase_url,
-                            service_key=settings.supabase_service_role_key,
-                            trading_account_id=str(account_id),
-                            error=str(exc),
-                        )
-                    except Exception:
-                        log.exception("Failed recording credential error account=%s", account_id)
-                ack_job(client, settings.redis_queue_key, job)
+                fail_job(client, http, settings, job, job_type=job_type, error=str(exc), log=log)
                 continue
 
             platform = str(job.get("platform") or "mt5").lower()
             is_mt4 = platform == "mt4"
+            try:
+                terminal_path = pick_job_terminal(job, platform, settings, client)
+            except TerminalNotConfigured as exc:
+                log.warning("Skipping %s job account=%s: %s", job_type, account_id, exc)
+                fail_job(client, http, settings, job, job_type=job_type, error=str(exc), log=log)
+                continue
+            except Exception as exc:
+                log.exception("Failed picking a terminal for %s job account=%s", job_type, account_id)
+                fail_job(client, http, settings, job, job_type=job_type, error=f"Bridge terminal error: {exc}", log=log)
+                continue
             if is_mt4:
-                if not settings.mt4_terminal_path and not settings.mt4_terminal_map_path:
-                    raise RuntimeError("MT4_TERMINAL_PATH is not configured on the bridge")
-                terminal_path = pick_terminal_path(
-                    str(job.get("server") or ""),
-                    platform="mt4",
-                    default_path=settings.mt4_terminal_path,
-                    map_path=settings.mt4_terminal_map_path or None,
-                    redis_client=client,
-                    fallback_lock_key=settings.mt4_lock_key,
-                    login=job.get("login"),
-                )
-                if not terminal_path:
-                    raise RuntimeError("MT4_TERMINAL_PATH is not configured on the bridge")
                 lock_key = lock_key_for_terminal(
                     "mt4", terminal_path, fallback_key=settings.mt4_lock_key
                 )
@@ -294,15 +332,6 @@ def main() -> None:
                 init_timeout = settings.mt4_init_timeout_ms
                 adapter = mt4
             else:
-                terminal_path = pick_terminal_path(
-                    str(job.get("server") or ""),
-                    platform="mt5",
-                    default_path=settings.mt5_terminal_path,
-                    map_path=settings.mt5_terminal_map_path or None,
-                    redis_client=client,
-                    fallback_lock_key=settings.mt5_lock_key,
-                    login=job.get("login"),
-                )
                 lock_key = lock_key_for_terminal(
                     "mt5", terminal_path, fallback_key=settings.mt5_lock_key
                 )
