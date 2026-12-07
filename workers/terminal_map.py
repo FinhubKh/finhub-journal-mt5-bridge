@@ -35,7 +35,8 @@ def _load_map(map_path: str) -> dict:
         _map_cache[map_path] = (mtime, data)
         return data
 
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    # PowerShell Set-Content -Encoding UTF8 writes a BOM; utf-8-sig strips it.
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
     prefixes = {
         str(k): str(v)
         for k, v in (raw.get("prefixes") or {}).items()

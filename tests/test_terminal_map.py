@@ -218,3 +218,13 @@ def test_remember_slot_login_none_forgets(tmp_path: Path):
     assert redis.values[slot_login_key("mt5", slots[0])] == "111"
     remember_slot_login(redis, "mt5", slots[0], None)
     assert slot_login_key("mt5", slots[0]) not in redis.values
+
+
+def test_load_map_accepts_utf8_bom(tmp_path: Path):
+    """PowerShell Set-Content -Encoding UTF8 writes a BOM; the map must still load."""
+    exe = tmp_path / "slot1" / "terminal64.exe"
+    exe.parent.mkdir()
+    exe.write_text("x")
+    map_path = tmp_path / "map.json"
+    map_path.write_bytes(b"\xef\xbb\xbf" + ('{"default": "%s", "slots": [], "prefixes": {}}' % exe.as_posix()).encode())
+    assert list_terminal_slots(default_path="", map_path=str(map_path)) == [str(exe)]
