@@ -8,6 +8,10 @@ from pathlib import Path
 from jobqueue.redis_lock import lock_held
 from workers.terminal_lock import lock_key_for_terminal
 
+# Which account each terminal slot is logged into, so a job can reuse a warm session instead
+# of relaunching the terminal to switch accounts (the slowest part of a sync).
+SLOT_LOGIN_TTL_SECONDS = 12 * 3600
+
 _map_cache: dict[str, tuple[float, dict]] = {}
 
 
@@ -88,6 +92,39 @@ def resolve_terminal_path(
     return default_path or fallback
 
 
+def slot_login_key(platform: str, terminal_path: str) -> str:
+    """Redis key holding the login a terminal slot was last left logged into."""
+    lock_key = lock_key_for_terminal(platform, terminal_path, fallback_key="")
+    return lock_key.replace(":lock:", ":slot_login:", 1) if lock_key else ""
+
+
+def remember_slot_login(redis_client, platform: str, terminal_path: str, login) -> None:
+    """Record that this slot's terminal is now logged into ``login`` (None = unknown / shut)."""
+    key = slot_login_key(platform, terminal_path)
+    if redis_client is None or not key:
+        return
+    try:
+        if login in (None, ""):
+            redis_client.delete(key)
+        else:
+            redis_client.setex(key, SLOT_LOGIN_TTL_SECONDS, str(login))
+    except Exception:
+        pass
+
+
+def _slot_login(redis_client, platform: str, terminal_path: str) -> str:
+    key = slot_login_key(platform, terminal_path)
+    if not key:
+        return ""
+    try:
+        raw = redis_client.get(key)
+    except Exception:
+        return ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    return str(raw or "")
+
+
 def pick_terminal_path(
     server: str,
     *,
@@ -96,10 +133,13 @@ def pick_terminal_path(
     map_path: str | None = None,
     redis_client=None,
     fallback_lock_key: str = "",
+    login=None,
 ) -> str:
     """Prefer a free slot so concurrent syncs use different portable installs.
 
-    Order: broker-mapped path if free → first free pool slot → broker/default path.
+    Order: free slot already logged into ``login`` → broker-mapped path if free →
+    first free slot not holding another account → first free pool slot →
+    broker/default path.
     """
     preferred = resolve_terminal_path(
         server,
@@ -125,9 +165,21 @@ def pick_terminal_path(
         except Exception:
             return False
 
-    if preferred and _free(preferred):
+    free = [path for path in candidates if _free(path)]
+    if not free:
+        return preferred or candidates[0]
+
+    wanted = str(login or "").strip()
+    held = {path: _slot_login(redis_client, platform, path) for path in free} if wanted else {}
+    if wanted:
+        for path in free:
+            if held[path] == wanted:
+                return path
+    if preferred in free:
         return preferred
-    for path in candidates:
-        if _free(path):
-            return path
-    return preferred or candidates[0]
+    if wanted:
+        # Keep other accounts' warm sessions when an idle slot is available.
+        for path in free:
+            if not held[path]:
+                return path
+    return free[0]

@@ -11,7 +11,7 @@ from workers.logging_setup import get_logger
 from workers.mt5_worker import TERMINAL_ERROR_CODE, run_sync_job, run_verify_job
 from workers.supabase_client import record_sync_error
 from workers.terminal_lock import lock_key_for_terminal
-from workers.terminal_map import pick_terminal_path
+from workers.terminal_map import pick_terminal_path, remember_slot_login
 
 
 def _http_client() -> httpx.Client:
@@ -21,11 +21,55 @@ def _http_client() -> httpx.Client:
     )
 
 
+WORKER_HEARTBEAT_KEEP_SECONDS = 24 * 3600
+JOB_PULSE_SECONDS = 20
+
+
+def worker_heartbeat_key(base_key: str, worker_id: str) -> str:
+    """Per-worker heartbeat (unix seconds) the supervisor watchdog reads."""
+    return f"{base_key}:{worker_id}"
+
+
 def _touch_heartbeat(redis_client, key: str, ttl: int, worker_id: str) -> None:
     try:
-        redis_client.setex(key, ttl, f"{worker_id}:{int(time.time())}")
+        now = int(time.time())
+        redis_client.setex(key, ttl, f"{worker_id}:{now}")
+        redis_client.setex(worker_heartbeat_key(key, worker_id), WORKER_HEARTBEAT_KEEP_SECONDS, str(now))
     except Exception:
         pass
+
+
+class _JobPulse:
+    """Keeps this worker's heartbeat fresh while a job runs, for at most max_seconds.
+
+    A job stuck longer than that stops the pulse, so the supervisor watchdog restarts
+    the worker instead of waiting on it forever.
+    """
+
+    def __init__(self, redis_client, key: str, ttl: int, worker_id: str, max_seconds: int):
+        import threading
+
+        self._args = (redis_client, key, ttl, worker_id)
+        self._max = max(0, int(max_seconds))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"job-pulse-{worker_id}", daemon=True)
+
+    def _run(self) -> None:
+        deadline = time.monotonic() + self._max
+        while not self._stop.wait(JOB_PULSE_SECONDS):
+            if time.monotonic() >= deadline:
+                return
+            _touch_heartbeat(*self._args)
+
+    def __enter__(self):
+        _touch_heartbeat(*self._args)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._stop.set()
+        self._thread.join(timeout=1)
+        return False
 
 
 def _enqueue_deep_backfill(redis_client, queue_key: str, *, trading_account_id: str, platform: str, log) -> None:
@@ -81,8 +125,13 @@ def main() -> None:
         log.exception("Failed recovering leftover processing jobs on startup")
 
     last_recover = 0.0
+    pulse: _JobPulse | None = None
     with _http_client() as http:
         while True:
+            # Every path through a job ends back here, so this is where its pulse stops.
+            if pulse is not None:
+                pulse.__exit__(None, None, None)
+                pulse = None
             _touch_heartbeat(
                 client,
                 settings.worker_heartbeat_key,
@@ -111,6 +160,13 @@ def main() -> None:
                 continue
             if not job:
                 continue
+            pulse = _JobPulse(
+                client,
+                settings.worker_heartbeat_key,
+                settings.worker_heartbeat_ttl_seconds,
+                worker_id,
+                settings.worker_job_max_seconds,
+            ).__enter__()
             job_type = str(job.get("job_type") or "sync")
             account_id = job.get("trading_account_id")
 
@@ -226,6 +282,7 @@ def main() -> None:
                     map_path=settings.mt4_terminal_map_path or None,
                     redis_client=client,
                     fallback_lock_key=settings.mt4_lock_key,
+                    login=job.get("login"),
                 )
                 if not terminal_path:
                     raise RuntimeError("MT4_TERMINAL_PATH is not configured on the bridge")
@@ -244,6 +301,7 @@ def main() -> None:
                     map_path=settings.mt5_terminal_map_path or None,
                     redis_client=client,
                     fallback_lock_key=settings.mt5_lock_key,
+                    login=job.get("login"),
                 )
                 lock_key = lock_key_for_terminal(
                     "mt5", terminal_path, fallback_key=settings.mt5_lock_key
@@ -362,6 +420,12 @@ def main() -> None:
                             adapter.shutdown()
                         except Exception:
                             pass
+                if result.get("ok"):
+                    # The terminal stays up (keep_alive) on this account: later jobs reuse it.
+                    remember_slot_login(client, platform, terminal_path, job.get("login"))
+                elif result.get("error") != "mt5_lock_timeout":
+                    # Failed jobs force-shut the terminal, so the slot holds no session now.
+                    remember_slot_login(client, platform, terminal_path, None)
                 if result.get("ok"):
                     log.info("%s job succeeded account=%s result=%s", job_type, account_id, result)
                     if job_type == "sync" and result.get("schedule_deep_backfill"):

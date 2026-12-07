@@ -21,7 +21,89 @@ def mark_requeue(job: dict) -> dict:
 
 def _spawn_worker(worker_id: int) -> subprocess.Popen:
     env = dict(os.environ, WORKER_ID=str(worker_id))
-    return subprocess.Popen([sys.executable, "-m", "workers.run_worker"], env=env)
+    proc = subprocess.Popen([sys.executable, "-m", "workers.run_worker"], env=env)
+    proc.started_at = time.time()  # type: ignore[attr-defined]
+    return proc
+
+
+def stalled_workers(
+    redis_client,
+    workers: list,
+    *,
+    heartbeat_key: str,
+    stall_seconds: int,
+    now: float | None = None,
+) -> list[int]:
+    """Indexes of running workers whose own heartbeat is older than stall_seconds.
+
+    A worker that has not written a heartbeat yet counts from its start time, so a
+    freshly spawned worker gets the full grace period.
+    """
+    now = time.time() if now is None else now
+    stalled: list[int] = []
+    for index, proc in enumerate(workers):
+        if proc.poll() is not None:
+            continue
+        try:
+            raw = redis_client.get(f"{heartbeat_key}:{index}")
+        except Exception:
+            return []  # Redis unreachable: say nothing rather than restart everyone.
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        try:
+            last = float(raw) if raw else 0.0
+        except ValueError:
+            last = 0.0
+        last = max(last, float(getattr(proc, "started_at", 0.0) or 0.0))
+        if last and now - last > stall_seconds:
+            stalled.append(index)
+    return stalled
+
+
+class _Watchdog:
+    """Restarts workers that are alive but stopped beating (e.g. stuck on a dead socket)."""
+
+    CHECK_EVERY_SECONDS = 30
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.last_check = 0.0
+        self._redis = None
+
+    def check(self, workers: list) -> None:
+        now = time.monotonic()
+        if now - self.last_check < self.CHECK_EVERY_SECONDS:
+            return
+        self.last_check = now
+        try:
+            if self._redis is None:
+                from jobqueue.redis_client import make_redis
+
+                self._redis = make_redis(self.settings.redis_url)
+            stalled = stalled_workers(
+                self._redis,
+                workers,
+                heartbeat_key=self.settings.worker_heartbeat_key,
+                stall_seconds=int(self.settings.worker_stall_seconds),
+            )
+        except Exception:
+            log.exception("Watchdog check failed")
+            return
+        for index in stalled:
+            proc = workers[index]
+            log.error(
+                "worker-%d (pid=%s) has not sent a heartbeat for over %ss — restarting",
+                index,
+                proc.pid,
+                self.settings.worker_stall_seconds,
+            )
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except Exception:
+                log.exception("Could not stop stalled worker-%d (pid=%s)", index, proc.pid)
+            # The main loop sees it exited and starts a fresh worker in its slot; its
+            # claimed job is requeued by recover_stale_processing.
 
 
 class _AutoSync:
@@ -71,6 +153,7 @@ def main() -> None:
     pool_size = int(os.environ.get("WORKER_POOL_SIZE", settings.worker_pool_size))
     workers: list[subprocess.Popen] = []
     auto_sync = _AutoSync(settings)
+    watchdog = _Watchdog(settings)
     log.info(
         "Supervisor starting, pool_size=%d auto_sync=%s every %sm",
         pool_size,
@@ -93,6 +176,7 @@ def main() -> None:
                         proc.returncode,
                     )
                     workers[i] = _spawn_worker(i)
+            watchdog.check(workers)
             auto_sync.maybe_run()
             time.sleep(0.5)
     except KeyboardInterrupt:

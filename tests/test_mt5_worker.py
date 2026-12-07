@@ -99,6 +99,14 @@ def _supabase_transport(
             import json
 
             return httpx.Response(201, json=[])
+        if path.endswith("/rpc/ingest_synced_trades"):
+            import json
+
+            body = json.loads(request.content.decode())
+            if on_trades:
+                # Hand the rows over in the shape the plain upsert used to POST.
+                on_trades(httpx.Request("POST", request.url, json=body["p_rows"]))
+            return httpx.Response(200, json={"received": len(body["p_rows"]), "written": len(body["p_rows"])})
         if path.endswith("/trades"):
             if on_trades:
                 on_trades(request)

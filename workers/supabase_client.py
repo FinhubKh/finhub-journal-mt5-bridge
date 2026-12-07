@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -117,9 +118,18 @@ def account_has_cashflows(
         return False
 
 
+# Account rows barely change; a sync looks the same account up several times (credentials,
+# trades, cash flows), so keep each lookup for a minute.
+_ACCOUNT_CACHE_SECONDS = 60.0
+_account_cache: dict[str, tuple[float, dict]] = {}
+
+
 def fetch_trading_account(
     client: httpx.Client, *, supabase_url: str, service_key: str, trading_account_id: str
 ) -> dict | None:
+    cached = _account_cache.get(str(trading_account_id))
+    if cached and time.monotonic() - cached[0] < _ACCOUNT_CACHE_SECONDS:
+        return dict(cached[1])
     url = (
         f"{supabase_url.rstrip('/')}/rest/v1/trading_accounts"
         f"?select=id,user_id,name,pnl_denomination,platform"
@@ -128,7 +138,10 @@ def fetch_trading_account(
     res = client.get(url, headers=supabase_headers(service_key), timeout=30.0)
     res.raise_for_status()
     rows = res.json()
-    return rows[0] if rows else None
+    if not rows:
+        return None
+    _account_cache[str(trading_account_id)] = (time.monotonic(), rows[0])
+    return dict(rows[0])
 
 
 UPSERT_CHUNK = 200
@@ -162,6 +175,43 @@ def _post_upsert(
             raise RuntimeError(res.text or f"Failed to upsert ({res.status_code})")
 
 
+# Rows per ingest_synced_trades call; each call rebuilds the account's stats once.
+INGEST_CHUNK = 1000
+
+
+def _ingest_trades(
+    client: httpx.Client,
+    *,
+    supabase_url: str,
+    service_key: str,
+    trading_account_id: str,
+    rows: list,
+) -> int | None:
+    """Save rows through the ingest_synced_trades RPC: one statement per chunk, unchanged
+    rows skipped, one stats rebuild. Returns rows written, or None when the RPC is not
+    deployed yet (PGRST202) so the caller can fall back to plain upserts."""
+    if not rows:
+        return 0
+    url = f"{supabase_url.rstrip('/')}/rest/v1/rpc/ingest_synced_trades"
+    written = 0
+    for index, batch in enumerate(_chunked(rows, INGEST_CHUNK)):
+        res = client.post(
+            url,
+            headers=supabase_headers(service_key),
+            json={"p_account_id": trading_account_id, "p_rows": batch},
+            timeout=120.0,
+        )
+        if res.status_code == 404 and index == 0 and "PGRST202" in (res.text or ""):
+            return None
+        if res.status_code >= 400:
+            raise RuntimeError(res.text or f"Failed to save trades ({res.status_code})")
+        try:
+            written += int((res.json() or {}).get("written") or 0)
+        except Exception:
+            pass
+    return written
+
+
 def upsert_trades(
     client: httpx.Client,
     *,
@@ -180,13 +230,22 @@ def upsert_trades(
         raise LookupError("Trading account not found")
 
     rows = trades_to_rows(trades, account["user_id"], account, "investor_bridge")
-    url = f"{supabase_url.rstrip('/')}/rest/v1/trades?on_conflict=account_id,ticket"
-    # One write per trade. Split shapes so PostgREST does not null out omitted
-    # r_value when a batch mixes keys (preserves user-edited R when bridge has none).
-    plain = [row for row in rows if "r_value" not in row]
-    with_r = [row for row in rows if "r_value" in row]
-    _post_upsert(client, url=url, service_key=service_key, rows=plain)
-    _post_upsert(client, url=url, service_key=service_key, rows=with_r)
+    written = _ingest_trades(
+        client,
+        supabase_url=supabase_url,
+        service_key=service_key,
+        trading_account_id=trading_account_id,
+        rows=rows,
+    )
+    if written is None:
+        # ingest_synced_trades not deployed yet: plain upserts (stats rebuilt per statement).
+        url = f"{supabase_url.rstrip('/')}/rest/v1/trades?on_conflict=account_id,ticket"
+        # Split shapes so PostgREST does not null out omitted r_value when a batch mixes
+        # keys (preserves user-edited R when bridge has none).
+        plain = [row for row in rows if "r_value" not in row]
+        with_r = [row for row in rows if "r_value" in row]
+        _post_upsert(client, url=url, service_key=service_key, rows=plain)
+        _post_upsert(client, url=url, service_key=service_key, rows=with_r)
 
     synced_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     _patch_investor_credentials(
@@ -196,7 +255,7 @@ def upsert_trades(
         trading_account_id=trading_account_id,
         payload={"last_synced_at": synced_at, "last_sync_error": None, "sync_stage": None},
     )
-    return {"inserted": len(rows), "last_synced_at": synced_at}
+    return {"inserted": len(rows), "changed": written, "last_synced_at": synced_at}
 
 
 def upsert_cashflows(

@@ -72,11 +72,18 @@ class Settings(BaseSettings):
     worker_heartbeat_key: str = "finhubkh:mt5:worker_heartbeat"
     worker_heartbeat_ttl_seconds: int = 60
     processing_stale_seconds: int = 600
+    # Supervisor watchdog: restart a worker whose own heartbeat is older than this.
+    # Idle workers beat every few seconds; during a job a pulse keeps it fresh for up to
+    # worker_job_max_seconds, so a job stuck past that is restarted too.
+    worker_stall_seconds: int = 300
+    worker_job_max_seconds: int = 7200
     # Background auto-sync (run by the supervisor). Accounts older than the interval
     # are queued behind user-initiated jobs, a few per tick.
     auto_sync_enabled: bool = True
     auto_sync_interval_minutes: int = 180
-    auto_sync_tick_seconds: int = 300
+    # Short tick: each tick only tops the queue up to auto_sync_max_backlog, so capacity
+    # follows how fast workers drain it (300s capped auto-sync at ~72 accounts an hour).
+    auto_sync_tick_seconds: int = 60
     auto_sync_batch_size: int = 6
     # Skip a tick while this many jobs are already waiting.
     auto_sync_max_backlog: int = 8

@@ -1,7 +1,9 @@
 import json
 
 import httpx
+import pytest
 
+from workers import supabase_client
 from workers.supabase_client import (
     account_has_cashflows,
     eq_value,
@@ -55,10 +57,117 @@ def test_resolve_pnl_usd_fallback():
     assert resolve_pnl_usd({"pnl_usd": 12}, account) == 12.0
 
 
-def test_upsert_trades_writes_db_and_status():
+@pytest.fixture(autouse=True)
+def _clear_account_cache():
+    supabase_client._account_cache.clear()
+    yield
+    supabase_client._account_cache.clear()
+
+
+def _rpc_missing() -> httpx.Response:
+    """PostgREST answer while ingest_synced_trades is not deployed."""
+    return httpx.Response(404, json={"code": "PGRST202", "message": "Could not find the function"})
+
+
+_ACCOUNT = {"id": "acct-1", "user_id": "user-1", "name": "Live", "pnl_denomination": "usd"}
+
+
+def _trade(ticket: int, r_value: float = 0) -> dict:
+    return {
+        "ticket": ticket,
+        "symbol": "EURUSD",
+        "direction": "buy",
+        "entry_price": 1,
+        "exit_price": 2,
+        "lot_size": 0.1,
+        "pnl_usd": 5,
+        "pnl_raw": 5,
+        "r_value": r_value,
+        "open_time": "2026-01-01T10:00:00Z",
+        "close_time": "2026-01-01T11:00:00Z",
+    }
+
+
+def test_upsert_trades_saves_through_ingest_rpc_in_one_call():
+    seen = {"rpc": [], "trades_posts": 0, "account_gets": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/trading_accounts"):
+            seen["account_gets"] += 1
+            return httpx.Response(200, json=[_ACCOUNT])
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            body = json.loads(request.content.decode())
+            seen["rpc"].append(body)
+            return httpx.Response(200, json={"received": len(body["p_rows"]), "written": 1})
+        if request.url.path.endswith("/trades"):
+            seen["trades_posts"] += 1
+            return httpx.Response(201)
+        if request.url.path.endswith("/investor_credentials"):
+            return httpx.Response(204)
+        return httpx.Response(500)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    kwargs = dict(supabase_url="https://example.supabase.co", service_key="svc", trading_account_id="acct-1")
+    result = upsert_trades(client, trades=[_trade(1), _trade(2, r_value=2.0)], **kwargs)
+
+    assert result["inserted"] == 2
+    assert result["changed"] == 1
+    assert seen["trades_posts"] == 0
+    assert len(seen["rpc"]) == 1
+    rows = seen["rpc"][0]["p_rows"]
+    assert seen["rpc"][0]["p_account_id"] == "acct-1"
+    assert "r_value" not in rows[0] and rows[1]["r_value"] == 2.0
+
+    # The account lookup is cached between calls of the same sync.
+    upsert_trades(client, trades=[_trade(3)], **kwargs)
+    assert seen["account_gets"] == 1
+
+
+def test_upsert_trades_ingest_chunks_of_1000():
+    seen = {"sizes": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/trading_accounts"):
+            return httpx.Response(200, json=[_ACCOUNT])
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            body = json.loads(request.content.decode())
+            seen["sizes"].append(len(body["p_rows"]))
+            return httpx.Response(200, json={"written": len(body["p_rows"])})
+        if request.url.path.endswith("/investor_credentials"):
+            return httpx.Response(204)
+        return httpx.Response(500)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = upsert_trades(
+        client, supabase_url="https://example.supabase.co", service_key="svc",
+        trading_account_id="acct-1", trades=[_trade(i) for i in range(2001)],
+    )
+    assert seen["sizes"] == [1000, 1000, 1]
+    assert result["changed"] == 2001
+
+
+def test_upsert_trades_ingest_error_raises():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/trading_accounts"):
+            return httpx.Response(200, json=[_ACCOUNT])
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            return httpx.Response(500, text="db error")
+        return httpx.Response(204)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError, match="db error"):
+        upsert_trades(
+            client, supabase_url="https://example.supabase.co", service_key="svc",
+            trading_account_id="acct-1", trades=[_trade(1)],
+        )
+
+
+def test_upsert_trades_fallback_writes_db_and_status():
     seen = {"urls": [], "prefer": []}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            return _rpc_missing()
         seen["urls"].append((request.method, str(request.url)))
         if request.url.path.endswith("/trading_accounts"):
             return httpx.Response(
@@ -112,11 +221,13 @@ def test_upsert_trades_writes_db_and_status():
     assert any("return=minimal" in p for p in seen["prefer"])
 
 
-def test_upsert_trades_writes_each_row_once_when_mixed_r():
+def test_upsert_trades_fallback_writes_each_row_once_when_mixed_r():
     """Rows with R and without R are homogeneous batches — no double upsert."""
     seen = {"trade_tickets": []}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            return _rpc_missing()
         if request.url.path.endswith("/trading_accounts"):
             return httpx.Response(
                 200,
@@ -175,10 +286,12 @@ def test_upsert_trades_writes_each_row_once_when_mixed_r():
     assert sorted(seen["trade_tickets"]) == [1, 2]
 
 
-def test_upsert_trades_chunks_large_batches():
+def test_upsert_trades_fallback_chunks_large_batches():
     seen = {"batches": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            return _rpc_missing()
         if request.url.path.endswith("/trading_accounts"):
             return httpx.Response(
                 200,

@@ -121,3 +121,100 @@ def test_pick_terminal_path_skips_held_slot(tmp_path: Path):
         fallback_lock_key="legacy",
     )
     assert picked == str(slot2)
+
+
+class _SlotRedis:
+    """Fake Redis with lock keys and slot-login keys."""
+
+    def __init__(self, held_keys=None, values=None):
+        self.held = set(held_keys or [])
+        self.values = dict(values or {})
+
+    def get(self, key):
+        if key in self.held:
+            return "1"
+        return self.values.get(key)
+
+    def setex(self, key, _ttl, value):
+        self.values[key] = value
+
+    def delete(self, key):
+        self.values.pop(key, None)
+
+
+def _three_slots(tmp_path: Path):
+    slots = []
+    for name in ("slot1", "slot2", "slot3"):
+        exe = tmp_path / name / "terminal64.exe"
+        exe.parent.mkdir()
+        exe.write_text("x")
+        slots.append(str(exe))
+    map_path = tmp_path / "map.json"
+    map_path.write_text(
+        '{"default": "%s", "slots": ["%s", "%s", "%s"], "prefixes": {}}'
+        % (Path(slots[0]).as_posix(), *(Path(s).as_posix() for s in slots)),
+        encoding="utf-8",
+    )
+    return slots, str(map_path)
+
+
+def test_pick_terminal_path_reuses_slot_logged_into_same_account(tmp_path: Path):
+    from workers.terminal_map import remember_slot_login
+
+    slots, map_path = _three_slots(tmp_path)
+    redis = _SlotRedis()
+    remember_slot_login(redis, "mt5", slots[0], 111)
+    remember_slot_login(redis, "mt5", slots[2], 222)
+    picked = pick_terminal_path(
+        "UnknownBroker", platform="mt5", default_path=slots[0], map_path=map_path,
+        redis_client=redis, fallback_lock_key="legacy", login="222",
+    )
+    assert picked == slots[2]
+
+
+def test_pick_terminal_path_keeps_other_warm_sessions_when_idle_slot_free(tmp_path: Path):
+    from workers.terminal_map import remember_slot_login
+
+    slots, map_path = _three_slots(tmp_path)
+    redis = _SlotRedis()
+    remember_slot_login(redis, "mt5", slots[0], 111)
+    picked = pick_terminal_path(
+        "UnknownBroker", platform="mt5", default_path=slots[0], map_path=map_path,
+        redis_client=redis, fallback_lock_key="legacy", login=333,
+    )
+    # slots[0] is the default (preferred) path and free, so it still wins over an idle slot.
+    assert picked == slots[0]
+
+    held = lock_key_for_terminal("mt5", slots[0], fallback_key="legacy")
+    remember_slot_login(redis, "mt5", slots[1], 444)
+    redis.held.add(held)
+    picked = pick_terminal_path(
+        "UnknownBroker", platform="mt5", default_path=slots[0], map_path=map_path,
+        redis_client=redis, fallback_lock_key="legacy", login=333,
+    )
+    assert picked == slots[2]  # slot2 holds account 444; slot3 is idle
+
+
+def test_pick_terminal_path_skips_busy_slot_even_if_logged_in(tmp_path: Path):
+    from workers.terminal_map import remember_slot_login
+
+    slots, map_path = _three_slots(tmp_path)
+    redis = _SlotRedis()
+    remember_slot_login(redis, "mt5", slots[1], 555)
+    redis.held.add(lock_key_for_terminal("mt5", slots[1], fallback_key="legacy"))
+    picked = pick_terminal_path(
+        "UnknownBroker", platform="mt5", default_path=slots[0], map_path=map_path,
+        redis_client=redis, fallback_lock_key="legacy", login=555,
+    )
+    assert picked == slots[0]
+
+
+def test_remember_slot_login_none_forgets(tmp_path: Path):
+    from workers.terminal_map import remember_slot_login, slot_login_key
+
+    slots, _ = _three_slots(tmp_path)
+    redis = _SlotRedis()
+    remember_slot_login(redis, "mt5", slots[0], 111)
+    assert redis.values[slot_login_key("mt5", slots[0])] == "111"
+    remember_slot_login(redis, "mt5", slots[0], None)
+    assert slot_login_key("mt5", slots[0]) not in redis.values
