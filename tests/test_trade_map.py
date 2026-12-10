@@ -84,3 +84,44 @@ def test_balance_deal_with_out_entry_is_not_a_trade():
     ]
     assert deals_to_trades(deals) == []
     assert deals_to_cashflows(deals)[0]["op_type"] == "deposit"
+
+
+def _partial_deals(outs: int) -> list:
+    """Position 50 opened by order 10; `outs` partial exits by orders 11, 12, ..."""
+    deals = [
+        {"ticket": 1, "order": 10, "position_id": 50, "entry": "in", "type": "buy",
+         "symbol": "XAUUSD", "price": 2000.0, "volume": 1.0, "profit": 0, "swap": 0,
+         "commission": 0, "time": "2026-01-01T10:00:00Z"},
+    ]
+    for i in range(outs):
+        deals.append(
+            {"ticket": 2 + i, "order": 11 + i, "position_id": 50, "entry": "out", "type": "sell",
+             "symbol": "XAUUSD", "price": 2010.0, "volume": 0.5, "profit": 50, "swap": 0,
+             "commission": 0, "time": f"2026-01-01T1{1 + i}:00:00Z"}
+        )
+    return deals
+
+
+def test_single_exit_has_no_replaces_ticket():
+    trades = deals_to_trades(_partial_deals(1))
+    assert trades[0]["ticket"] == 10
+    assert "replaces_ticket" not in trades[0]
+
+
+def test_partial_exits_point_back_at_the_entry_order():
+    """Exit 1 may already be stored under the entry order from a sync that saw only it."""
+    first_sync = deals_to_trades(_partial_deals(1))
+    second_sync = deals_to_trades(_partial_deals(2))
+    assert first_sync[0]["ticket"] == 10
+    assert [t["ticket"] for t in second_sync] == [11, 12]
+    assert [t["replaces_ticket"] for t in second_sync] == [10, 10]
+    # Same exit, same close time and lot in both syncs: what the database matches on.
+    assert second_sync[0]["close_time"] == first_sync[0]["close_time"]
+    assert second_sync[0]["lot_size"] == first_sync[0]["lot_size"]
+
+
+def test_exit_only_history_points_back_at_the_position():
+    deals = [d for d in _partial_deals(2) if d["entry"] == "out"]
+    trades = deals_to_trades(deals)
+    assert [t["ticket"] for t in trades] == [11, 12]
+    assert [t["replaces_ticket"] for t in trades] == [50, 50]

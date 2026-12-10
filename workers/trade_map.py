@@ -79,7 +79,7 @@ def deals_to_trades(deals: list) -> list:
             bucket["outs"].append(d)
 
     out = []
-    for group in by_pos.values():
+    for pos_id, group in by_pos.items():
         ins = group["ins"]
         outs = group["outs"]
         if not outs:
@@ -100,6 +100,15 @@ def deals_to_trades(deals: list) -> list:
             open_time = _iso(outs[0].get("time"))
             first_entry = None
 
+        # A sync that saw only one exit saved it under the entry order. Once the position has
+        # more exits, each is saved under its own order, so exit 1 may already be stored under
+        # the entry order: replaces_ticket lets the database move that row instead of keeping
+        # both (it matches only a row with the same close time, lot and symbol).
+        if first_entry is not None:
+            entry_ticket = int(first_entry.get("order") or first_entry.get("ticket") or 0)
+        else:
+            entry_ticket = int(pos_id or 0)
+
         for idx, exit_ in enumerate(outs):
             pnl_raw = _deal_fees(exit_)
             if idx == 0:
@@ -117,22 +126,23 @@ def deals_to_trades(deals: list) -> list:
 
             sl_price = _sl_price(ins, exit_)
             exit_price = float(exit_.get("price") or 0)
-            out.append(
-                {
-                    "ticket": ticket,
-                    "symbol": exit_.get("symbol") or (first_entry or {}).get("symbol"),
-                    "direction": direction,
-                    "entry_price": float(entry_price),
-                    "exit_price": exit_price,
-                    "lot_size": float(exit_.get("volume") or 0),
-                    "pnl_raw": pnl_raw,
-                    "pnl_usd": pnl_raw,
-                    "r_value": _r_multiple(float(entry_price), exit_price, sl_price, pnl_raw),
-                    "sl_price": sl_price,
-                    "open_time": open_time,
-                    "close_time": _iso(exit_.get("time")),
-                }
-            )
+            row = {
+                "ticket": ticket,
+                "symbol": exit_.get("symbol") or (first_entry or {}).get("symbol"),
+                "direction": direction,
+                "entry_price": float(entry_price),
+                "exit_price": exit_price,
+                "lot_size": float(exit_.get("volume") or 0),
+                "pnl_raw": pnl_raw,
+                "pnl_usd": pnl_raw,
+                "r_value": _r_multiple(float(entry_price), exit_price, sl_price, pnl_raw),
+                "sl_price": sl_price,
+                "open_time": open_time,
+                "close_time": _iso(exit_.get("time")),
+            }
+            if entry_ticket and entry_ticket != ticket:
+                row["replaces_ticket"] = entry_ticket
+            out.append(row)
     return out
 
 

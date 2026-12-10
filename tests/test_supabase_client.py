@@ -420,3 +420,57 @@ def test_upsert_cashflows_writes_deposits():
     assert seen["rows"][0]["op_type"] == "deposit"
     assert seen["rows"][0]["amount"] == 1000
     assert seen["rows"][0]["source"] == "investor_bridge"
+
+
+def test_trades_to_rows_passes_replaces_ticket():
+    rows = trades_to_rows(
+        [_trade(11) | {"replaces_ticket": 10}, _trade(12)], "user-1", _ACCOUNT, "investor_bridge"
+    )
+    assert rows[0]["replaces_ticket"] == 10
+    assert "replaces_ticket" not in rows[1]
+
+
+def test_upsert_trades_sends_replaces_ticket_to_ingest():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/trading_accounts"):
+            return httpx.Response(200, json=[_ACCOUNT])
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            seen["rows"] = json.loads(request.content.decode())["p_rows"]
+            return httpx.Response(200, json={"received": 1, "written": 0, "merged": 1})
+        if request.url.path.endswith("/investor_credentials"):
+            return httpx.Response(204)
+        return httpx.Response(500)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = upsert_trades(
+        client, supabase_url="https://example.supabase.co", service_key="svc",
+        trading_account_id="acct-1", trades=[_trade(11) | {"replaces_ticket": 10}],
+    )
+    assert seen["rows"][0]["replaces_ticket"] == 10
+    assert result["changed"] == 1  # a merge counts as a change
+
+
+def test_upsert_trades_fallback_drops_replaces_ticket():
+    """PostgREST rejects unknown columns, so the plain upsert must not send it."""
+    seen = {"rows": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            return _rpc_missing()
+        if request.url.path.endswith("/trading_accounts"):
+            return httpx.Response(200, json=[_ACCOUNT])
+        if request.url.path.endswith("/trades"):
+            seen["rows"].extend(json.loads(request.content.decode()))
+            return httpx.Response(201)
+        if request.url.path.endswith("/investor_credentials"):
+            return httpx.Response(204)
+        return httpx.Response(500)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    upsert_trades(
+        client, supabase_url="https://example.supabase.co", service_key="svc",
+        trading_account_id="acct-1", trades=[_trade(11) | {"replaces_ticket": 10}],
+    )
+    assert seen["rows"] and all("replaces_ticket" not in row for row in seen["rows"])

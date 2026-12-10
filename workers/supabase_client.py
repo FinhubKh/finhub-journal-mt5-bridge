@@ -57,6 +57,9 @@ def trades_to_rows(trades: list, user_id: str, matched_account: dict, source: st
         r_value = float(t.get("r_value") or 0)
         if abs(r_value) > 0.01:
             row["r_value"] = r_value
+        # Read only by ingest_synced_trades (partial closes, see trade_map.deals_to_trades).
+        if t.get("replaces_ticket"):
+            row["replaces_ticket"] = t["replaces_ticket"]
         rows.append(row)
     return rows
 
@@ -206,7 +209,8 @@ def _ingest_trades(
         if res.status_code >= 400:
             raise RuntimeError(res.text or f"Failed to save trades ({res.status_code})")
         try:
-            written += int((res.json() or {}).get("written") or 0)
+            body = res.json() or {}
+            written += int(body.get("written") or 0) + int(body.get("merged") or 0)
         except Exception:
             pass
     return written
@@ -240,6 +244,8 @@ def upsert_trades(
     if written is None:
         # ingest_synced_trades not deployed yet: plain upserts (stats rebuilt per statement).
         url = f"{supabase_url.rstrip('/')}/rest/v1/trades?on_conflict=account_id,ticket"
+        # Not a trades column: PostgREST would reject the whole batch.
+        rows = [{k: v for k, v in row.items() if k != "replaces_ticket"} for row in rows]
         # Split shapes so PostgREST does not null out omitted r_value when a batch mixes
         # keys (preserves user-edited R when bridge has none).
         plain = [row for row in rows if "r_value" not in row]
