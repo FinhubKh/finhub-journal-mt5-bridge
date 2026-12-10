@@ -100,10 +100,11 @@ def deals_to_trades(deals: list) -> list:
             open_time = _iso(outs[0].get("time"))
             first_entry = None
 
-        # A sync that saw only one exit saved it under the entry order. Once the position has
-        # more exits, each is saved under its own order, so exit 1 may already be stored under
-        # the entry order: replaces_ticket lets the database move that row instead of keeping
-        # both (it matches only a row with the same close time, lot and symbol).
+        # The same exit can be saved under two tickets: the entry order (= position id) while it
+        # is the position's only exit and the entry is visible, its own exit order otherwise
+        # (several exits, or a sync window that starts after the entry). Each row names the
+        # other one as replaces_ticket, so ingest_synced_trades keeps a single row (it matches
+        # only a row with the same close time, lot and symbol).
         if first_entry is not None:
             entry_ticket = int(first_entry.get("order") or first_entry.get("ticket") or 0)
         else:
@@ -140,8 +141,10 @@ def deals_to_trades(deals: list) -> list:
                 "open_time": open_time,
                 "close_time": _iso(exit_.get("time")),
             }
-            if entry_ticket and entry_ticket != ticket:
-                row["replaces_ticket"] = entry_ticket
+            exit_ticket = int(exit_.get("order") or exit_.get("ticket") or 0)
+            other = exit_ticket if ticket == entry_ticket else entry_ticket
+            if other and other != ticket:
+                row["replaces_ticket"] = other
             out.append(row)
     return out
 

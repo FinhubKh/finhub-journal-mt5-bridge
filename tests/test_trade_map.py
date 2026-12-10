@@ -102,10 +102,11 @@ def _partial_deals(outs: int) -> list:
     return deals
 
 
-def test_single_exit_has_no_replaces_ticket():
+def test_single_exit_points_at_its_exit_order():
+    """A sync that could not see the entry saved this exit under its exit order."""
     trades = deals_to_trades(_partial_deals(1))
     assert trades[0]["ticket"] == 10
-    assert "replaces_ticket" not in trades[0]
+    assert trades[0]["replaces_ticket"] == 11
 
 
 def test_partial_exits_point_back_at_the_entry_order():
@@ -125,3 +126,11 @@ def test_exit_only_history_points_back_at_the_position():
     trades = deals_to_trades(deals)
     assert [t["ticket"] for t in trades] == [11, 12]
     assert [t["replaces_ticket"] for t in trades] == [50, 50]
+
+
+def test_exit_only_single_exit_points_at_the_position():
+    deals = [d for d in _partial_deals(1) if d["entry"] == "out"]
+    trades = deals_to_trades(deals)
+    assert trades[0]["ticket"] == 11
+    assert trades[0]["entry_price"] == 0.0
+    assert trades[0]["replaces_ticket"] == 50
