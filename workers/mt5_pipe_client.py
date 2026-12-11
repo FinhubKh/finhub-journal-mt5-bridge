@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import logging
 import struct
 import subprocess
 import time
@@ -29,6 +30,20 @@ CMD_TERMINAL_INFO = 180
 CMD_HISTORY_DEALS_GET = 151
 CMD_HISTORY_DEALS_TOTAL = 150
 
+# A terminal launched just now needs a few seconds before its pipe opens and a
+# few more to log in. Wait on those events instead of a fixed sleep.
+LAUNCH_PIPE_TIMEOUT_MS = 45000
+LOGIN_WAIT_S = 20.0
+LOGIN_POLL_S = 0.25
+KILL_WAIT_S = 5.0
+
+SYNCHRONIZE = 0x00100000
+
+HISTORY_SETTLE_PAUSE_S = 1.0
+HISTORY_SETTLE_MAX_READS = 5
+
+log = logging.getLogger(__name__)
+
 # Config-only / offline sessions often report this company with a zero balance.
 _METAQUOTES_COMPANIES = {
     "metaquotes ltd",
@@ -37,7 +52,17 @@ _METAQUOTES_COMPANIES = {
     "metaquotes software corp",
 }
 
-_k32 = ctypes.windll.kernel32
+try:
+    _k32 = ctypes.windll.kernel32
+except AttributeError:  # not Windows (unit tests); every pipe call needs Windows
+    _k32 = None
+try:
+    _k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    _k32.OpenProcess.restype = ctypes.c_void_p
+    _k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    _k32.WaitForSingleObject.restype = ctypes.c_uint32
+except Exception:
+    pass
 try:
     _k32.CancelIoEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _k32.CancelIoEx.restype = ctypes.c_int
@@ -97,6 +122,8 @@ class Mt5PipeClient:
         self._last_error = (0, "Success")
         self._path = ""
         self._build = 0
+        # True when the last initialize/login started the terminal on a new session.
+        self.launched = False
 
     def last_error(self):
         return self._last_error
@@ -174,7 +201,7 @@ class Mt5PipeClient:
                     )
                 except Exception:
                     pass
-            time.sleep(1.5)
+            self._wait_pids_exit(pids, KILL_WAIT_S)
             return
         # Fallback when we cannot resolve PIDs: never wipe sibling slots.
         if path:
@@ -188,6 +215,29 @@ class Mt5PipeClient:
         except Exception:
             pass
         time.sleep(2)
+
+    @staticmethod
+    def _wait_pids_exit(pids: list[int], timeout_s: float) -> None:
+        """Return once every pid has exited (or timeout_s has passed)."""
+        deadline = time.time() + timeout_s
+        for pid in pids:
+            handle = None
+            try:
+                handle = _k32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            except Exception:
+                handle = None
+            if not handle:
+                continue  # already gone
+            try:
+                left_ms = max(0, int((deadline - time.time()) * 1000))
+                _k32.WaitForSingleObject(handle, left_ms)
+            except Exception:
+                time.sleep(1.5)
+            finally:
+                try:
+                    _k32.CloseHandle(handle)
+                except Exception:
+                    pass
 
     def _write_login_ini(self, path: str, login: int, password: str, server: str) -> Path:
         cfg_dir = Path(path).parent / "Config"
@@ -212,12 +262,13 @@ class Mt5PipeClient:
         password: str | None = None,
         server: str | None = None,
         restart: bool = False,
-    ):
+    ) -> bool:
+        """Launch the terminal unless it is already running. True if it launched."""
         if restart:
             self._kill_terminals(path)
         elif self._pids_for_terminal_path(path):
             # This slot is already up — do not treat a sibling terminal64 as "ready".
-            return
+            return False
 
         args = [path]
         if portable:
@@ -229,7 +280,8 @@ class Mt5PipeClient:
             ini = self._write_login_ini(path, int(login), password, server)
             args.append(f"/config:{ini}")
         subprocess.Popen(args, cwd=str(Path(path).parent))
-        time.sleep(12)
+        # No fixed sleep: the caller waits for the pipe, then for the login.
+        return True
 
     def _read_exact(self, size: int) -> bytes:
         buf = bytearray()
@@ -296,6 +348,66 @@ class Mt5PipeClient:
             self._build = struct.unpack("<I", data[:4])[0]
         return True
 
+    def _account_matches(self, info, login: int, server: str) -> bool:
+        current = int(getattr(info, "login", 0) or 0) if info else 0
+        return current == int(login) and self._session_is_live(info, server)
+
+    def _await_session(self, login: int, server: str, timeout_s: float = LOGIN_WAIT_S):
+        """Poll until the terminal is on `login` and connected. Returns (info, ok)."""
+        deadline = time.time() + timeout_s
+        info = None
+        while True:
+            info = self.account_info()
+            if self._account_matches(info, login, server):
+                return info, True
+            if time.time() >= deadline:
+                return info, False
+            time.sleep(LOGIN_POLL_S)
+
+    def _set_session_error(self, info, login: int, server: str) -> None:
+        current = int(getattr(info, "login", 0) or 0) if info else 0
+        if current != int(login):
+            self._set_error(
+                -6,
+                f"Authorization failed (terminal login={current}, wanted={login})",
+            )
+            return
+        company = getattr(info, "company", "") or "?"
+        self._set_error(
+            -6,
+            "Authorization failed (not connected to trade server"
+            f" — company={company})",
+        )
+
+    def _relaunch_and_login(self, path: str, login: int, password: str, server: str, *, portable: bool, timeout: int) -> bool:
+        """Restart this terminal on `login` via /config and wait until it is live."""
+        self.shutdown()
+        self._start_terminal(
+            path,
+            portable=portable,
+            login=int(login),
+            password=password,
+            server=server,
+            restart=True,
+        )
+        t0 = time.time()
+        if not self._connect_and_init(path, max(int(timeout), LAUNCH_PIPE_TIMEOUT_MS)):
+            return False
+        t_pipe = time.time() - t0
+        info, ok = self._await_session(login, server)
+        self.launched = True
+        log.info(
+            "mt5 relaunch path=%s pipe=%.1fs live=%.1fs ok=%s",
+            path,
+            t_pipe,
+            time.time() - t0,
+            ok,
+        )
+        if not ok:
+            self._set_session_error(info, login, server)
+            return False
+        return True
+
     def initialize(
         self,
         path: str,
@@ -310,10 +422,12 @@ class Mt5PipeClient:
             self._set_error(-10004, "No terminal path")
             return False
         self._path = path
+        self.launched = False
         try:
             need_creds = login is not None and password is not None and server is not None
             # Start (or reuse) terminal; if we need a specific account, prefer config login.
-            self._start_terminal(
+            t0 = time.time()
+            launched = self._start_terminal(
                 path,
                 portable=portable,
                 login=int(login) if need_creds else None,
@@ -321,47 +435,29 @@ class Mt5PipeClient:
                 server=server if need_creds else None,
                 restart=False,
             )
-            if not self._connect_and_init(path, timeout):
+            pipe_timeout = max(int(timeout), LAUNCH_PIPE_TIMEOUT_MS) if launched else timeout
+            if not self._connect_and_init(path, pipe_timeout):
                 return False
 
             if need_creds:
-                info = self.account_info()
-                current = int(getattr(info, "login", 0) or 0) if info else 0
-                if current != int(login) or not self._session_is_live(info, server):
-                    # Wrong/missing/offline account — relaunch with /config login ini.
-                    self.shutdown()
-                    self._start_terminal(
+                if launched:
+                    # Fresh start with /config: wait for its own login to finish.
+                    info, ok = self._await_session(int(login), server)
+                    self.launched = True
+                    log.info(
+                        "mt5 launch path=%s live=%.1fs ok=%s",
                         path,
-                        portable=portable,
-                        login=int(login),
-                        password=password,
-                        server=server,
-                        restart=True,
+                        time.time() - t0,
+                        ok,
                     )
-                    if not self._connect_and_init(path, timeout):
+                    if not ok:
+                        self._set_session_error(info, int(login), server)
                         return False
-                    # Broker history/server handshake can lag a few seconds after /config.
-                    info = None
-                    for _ in range(6):
-                        info = self.account_info()
-                        current = int(getattr(info, "login", 0) or 0) if info else 0
-                        if current == int(login) and self._session_is_live(info, server):
-                            break
-                        time.sleep(1.0)
-                    current = int(getattr(info, "login", 0) or 0) if info else 0
-                    if current != int(login):
-                        self._set_error(
-                            -6,
-                            f"Authorization failed (terminal login={current}, wanted={login})",
-                        )
-                        return False
-                    if not self._session_is_live(info, server):
-                        company = getattr(info, "company", "") or "?"
-                        self._set_error(
-                            -6,
-                            "Authorization failed (not connected to trade server"
-                            f" — company={company})",
-                        )
+                elif not self._account_matches(self.account_info(), int(login), server):
+                    # Wrong/missing/offline account — relaunch with /config login ini.
+                    if not self._relaunch_and_login(
+                        path, int(login), password, server, portable=portable, timeout=timeout
+                    ):
                         return False
 
             self._set_error(0, "Success")
@@ -376,39 +472,11 @@ class Mt5PipeClient:
         if not self._path:
             self._set_error(-10004, "No terminal path")
             return False
+        self.launched = False
         try:
-            self.shutdown()
-            self._start_terminal(
-                self._path,
-                portable=True,
-                login=int(login),
-                password=password,
-                server=server,
-                restart=True,
-            )
-            if not self._connect_and_init(self._path, 60000):
-                return False
-            info = None
-            for _ in range(6):
-                info = self.account_info()
-                current = int(getattr(info, "login", 0) or 0) if info else 0
-                if current == int(login) and self._session_is_live(info, server):
-                    break
-                time.sleep(1.0)
-            current = int(getattr(info, "login", 0) or 0) if info else 0
-            if current != int(login):
-                self._set_error(
-                    -6,
-                    f"Authorization failed (terminal login={current}, wanted={login})",
-                )
-                return False
-            if not self._session_is_live(info, server):
-                company = getattr(info, "company", "") or "?"
-                self._set_error(
-                    -6,
-                    "Authorization failed (not connected to trade server"
-                    f" — company={company})",
-                )
+            if not self._relaunch_and_login(
+                self._path, int(login), password, server, portable=True, timeout=60000
+            ):
                 return False
             self._set_error(0, "Success")
             return True
@@ -573,6 +641,9 @@ class MetaTrader5PipeAdapter:
         self._login = None
         self._password = None
         self._server = None
+        # Set after a login that (re)started the terminal: its history may still
+        # be loading, so history_deals re-reads until the count stops changing.
+        self._settle_history = False
 
     def _same_session(self, path, login, password, server) -> bool:
         return (
@@ -592,15 +663,20 @@ class MetaTrader5PipeAdapter:
             return True
 
         if self._session_ready:
-            try:
-                if self._client.login(login_i, password, server):
-                    self._path = normalized
-                    self._login = login_i
-                    self._password = password
-                    self._server = server
-                    return True
-            except Exception:
-                pass
+            # Switch accounts in place only on the job's own terminal. A job for
+            # another terminal reconnects there instead, so a terminal already on
+            # this account is reused without a restart.
+            if self._path == normalized:
+                try:
+                    if self._client.login(login_i, password, server):
+                        self._path = normalized
+                        self._login = login_i
+                        self._password = password
+                        self._server = server
+                        self._settle_history = True
+                        return True
+                except Exception:
+                    pass
             self.shutdown()
 
         ok = bool(
@@ -619,6 +695,7 @@ class MetaTrader5PipeAdapter:
             self._login = login_i
             self._password = password
             self._server = server
+            self._settle_history = bool(getattr(self._client, "launched", False))
         else:
             self._session_ready = False
         return ok
@@ -642,19 +719,36 @@ class MetaTrader5PipeAdapter:
         from workers.mt5_adapter import keep_history_deal, map_history_deal, HISTORY_CHUNK_DAYS
         from datetime import timedelta
 
-        raw = []
-        cursor = date_from
         chunk = timedelta(days=HISTORY_CHUNK_DAYS)
-        while cursor < date_to:
-            nxt = min(cursor + chunk, date_to)
-            batch = self._client.history_deals_get(cursor, nxt) or []
-            raw.extend(batch)
-            cursor = nxt
-            if callable(on_chunk):
-                try:
-                    on_chunk()
-                except Exception:
-                    pass
+
+        def fetch() -> list:
+            out = []
+            cursor = date_from
+            while cursor < date_to:
+                nxt = min(cursor + chunk, date_to)
+                batch = self._client.history_deals_get(cursor, nxt) or []
+                out.extend(batch)
+                cursor = nxt
+                if callable(on_chunk):
+                    try:
+                        on_chunk()
+                    except Exception:
+                        pass
+            return out
+
+        raw = fetch()
+        if self._settle_history:
+            # Right after a login the terminal may still be downloading history.
+            counts = [len(raw)]
+            for _ in range(HISTORY_SETTLE_MAX_READS):
+                time.sleep(HISTORY_SETTLE_PAUSE_S)
+                again = fetch()
+                counts.append(len(again))
+                if len(again) == len(raw):
+                    break
+                raw = again
+            self._settle_history = False
+            log.info("mt5 history settle counts=%s", counts)
 
         mapped = []
         seen = set()
