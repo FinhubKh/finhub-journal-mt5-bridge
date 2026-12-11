@@ -382,6 +382,7 @@ class Mt5PipeClient:
     def _relaunch_and_login(self, path: str, login: int, password: str, server: str, *, portable: bool, timeout: int) -> bool:
         """Restart this terminal on `login` via /config and wait until it is live."""
         self.shutdown()
+        t_kill = time.time()
         self._start_terminal(
             path,
             portable=portable,
@@ -397,8 +398,9 @@ class Mt5PipeClient:
         info, ok = self._await_session(login, server)
         self.launched = True
         log.info(
-            "mt5 relaunch path=%s pipe=%.1fs live=%.1fs ok=%s",
+            "mt5 relaunch path=%s restart=%.1fs pipe=%.1fs live=%.1fs ok=%s",
             path,
+            t0 - t_kill,
             t_pipe,
             time.time() - t0,
             ok,

@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 
@@ -167,6 +168,12 @@ def main() -> None:
 
     worker_id = os.environ.get("WORKER_ID", "0")
     log = get_logger(f"worker-{worker_id}")
+    # Terminal launch / login / history-settle timings go to this worker's log too.
+    pipe_log = logging.getLogger("workers.mt5_pipe_client")
+    pipe_log.setLevel(logging.INFO)
+    pipe_log.propagate = False
+    for handler in log.handlers:
+        pipe_log.addHandler(handler)
 
     settings = get_settings()
     if not settings.supabase_url or not settings.supabase_service_role_key:
