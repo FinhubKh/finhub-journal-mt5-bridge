@@ -189,14 +189,16 @@ def _ingest_trades(
     service_key: str,
     trading_account_id: str,
     rows: list,
-) -> int | None:
+) -> dict | None:
     """Save rows through the ingest_synced_trades RPC: one statement per chunk, unchanged
-    rows skipped, one stats rebuild. Returns rows written, or None when the RPC is not
-    deployed yet (PGRST202) so the caller can fall back to plain upserts."""
+    rows skipped, one stats rebuild. Returns {"changed": rows written or merged, "new": rows
+    added (None when the RPC does not report it)}, or None when the RPC is not deployed yet
+    (PGRST202) so the caller can fall back to plain upserts."""
     if not rows:
-        return 0
+        return {"changed": 0, "new": 0}
     url = f"{supabase_url.rstrip('/')}/rest/v1/rpc/ingest_synced_trades"
     written = 0
+    new: int | None = 0
     for index, batch in enumerate(_chunked(rows, INGEST_CHUNK)):
         res = client.post(
             url,
@@ -211,9 +213,22 @@ def _ingest_trades(
         try:
             body = res.json() or {}
             written += int(body.get("written") or 0) + int(body.get("merged") or 0)
+            if new is not None and "inserted" in body:
+                new += int(body.get("inserted") or 0)
+            else:
+                new = None
         except Exception:
-            pass
-    return written
+            new = None
+    return {"changed": written, "new": new}
+
+
+def sync_summary(changed: int | None, new: int | None) -> dict | None:
+    """What a sync did, for the app's result message: {"new": n, "updated": m}, or None
+    when the counts are unknown (the app then shows a generic "Trades updated")."""
+    if changed is None or new is None:
+        return None
+    new = max(0, int(new))
+    return {"new": new, "updated": max(0, int(changed) - new)}
 
 
 def upsert_trades(
@@ -234,14 +249,14 @@ def upsert_trades(
         raise LookupError("Trading account not found")
 
     rows = trades_to_rows(trades, account["user_id"], account, "investor_bridge")
-    written = _ingest_trades(
+    ingested = _ingest_trades(
         client,
         supabase_url=supabase_url,
         service_key=service_key,
         trading_account_id=trading_account_id,
         rows=rows,
     )
-    if written is None:
+    if ingested is None:
         # ingest_synced_trades not deployed yet: plain upserts (stats rebuilt per statement).
         url = f"{supabase_url.rstrip('/')}/rest/v1/trades?on_conflict=account_id,ticket"
         # Not a trades column: PostgREST would reject the whole batch.
@@ -259,8 +274,16 @@ def upsert_trades(
         supabase_url=supabase_url,
         service_key=service_key,
         trading_account_id=trading_account_id,
-        payload={"last_synced_at": synced_at, "last_sync_error": None, "sync_stage": None},
+        payload={
+            "last_synced_at": synced_at,
+            "last_sync_error": None,
+            "sync_stage": None,
+            "last_sync_summary": sync_summary(
+                (ingested or {}).get("changed"), (ingested or {}).get("new")
+            ),
+        },
     )
+    written = ingested["changed"] if ingested is not None else None
     return {"inserted": len(rows), "changed": written, "last_synced_at": synced_at}
 
 
@@ -339,7 +362,12 @@ def record_sync_success(
         supabase_url=supabase_url,
         service_key=service_key,
         trading_account_id=trading_account_id,
-        payload={"last_synced_at": synced_at, "last_sync_error": None, "sync_stage": None},
+        payload={
+            "last_synced_at": synced_at,
+            "last_sync_error": None,
+            "sync_stage": None,
+            "last_sync_summary": sync_summary(0, 0),
+        },
     )
     return synced_at
 

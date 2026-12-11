@@ -8,7 +8,9 @@ from workers.supabase_client import (
     account_has_cashflows,
     eq_value,
     record_sync_error,
+    record_sync_success,
     resolve_pnl_usd,
+    sync_summary,
     trades_to_rows,
     upsert_cashflows,
     upsert_trades,
@@ -216,6 +218,8 @@ def test_upsert_trades_fallback_writes_db_and_status():
     assert result["inserted"] == 1
     assert seen["trade_rows"][0]["user_id"] == "user-1"
     assert seen["status"]["last_sync_error"] is None
+    # The old path cannot tell new from changed rows: no summary, the app shows a generic message.
+    assert seen["status"]["last_sync_summary"] is None
     trade_posts = [u for m, u in seen["urls"] if m == "POST" and "/trades" in u]
     assert trade_posts and "on_conflict=account_id,ticket" in trade_posts[0]
     assert any("return=minimal" in p for p in seen["prefer"])
@@ -474,3 +478,71 @@ def test_upsert_trades_fallback_drops_replaces_ticket():
         trading_account_id="acct-1", trades=[_trade(11) | {"replaces_ticket": 10}],
     )
     assert seen["rows"] and all("replaces_ticket" not in row for row in seen["rows"])
+
+
+def _ingest_client(rpc_bodies):
+    """Mock Supabase whose ingest RPC answers with rpc_bodies in turn; records the status PATCH."""
+    seen = {"status": None}
+    answers = list(rpc_bodies)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/trading_accounts"):
+            return httpx.Response(200, json=[_ACCOUNT])
+        if request.url.path.endswith("/rpc/ingest_synced_trades"):
+            return httpx.Response(200, json=answers.pop(0))
+        if request.url.path.endswith("/investor_credentials"):
+            seen["status"] = json.loads(request.content.decode())
+            return httpx.Response(204)
+        return httpx.Response(500)
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), seen
+
+
+def test_upsert_trades_saves_new_and_updated_counts_with_last_synced_at():
+    client, seen = _ingest_client([{"received": 5, "written": 3, "merged": 1, "inserted": 2}])
+    upsert_trades(
+        client, supabase_url="https://example.supabase.co", service_key="svc",
+        trading_account_id="acct-1", trades=[_trade(i) for i in range(5)],
+    )
+    assert seen["status"]["last_sync_summary"] == {"new": 2, "updated": 2}
+    assert seen["status"]["last_synced_at"]
+
+
+def test_upsert_trades_sums_new_counts_across_chunks():
+    client, seen = _ingest_client([
+        {"written": 1000, "merged": 0, "inserted": 400},
+        {"written": 1, "merged": 0, "inserted": 1},
+    ])
+    upsert_trades(
+        client, supabase_url="https://example.supabase.co", service_key="svc",
+        trading_account_id="acct-1", trades=[_trade(i) for i in range(1001)],
+    )
+    assert seen["status"]["last_sync_summary"] == {"new": 401, "updated": 600}
+
+
+def test_upsert_trades_without_inserted_count_saves_no_summary():
+    # An ingest function from before 2026-12-11 does not report "inserted".
+    client, seen = _ingest_client([{"received": 2, "written": 2, "merged": 0}])
+    upsert_trades(
+        client, supabase_url="https://example.supabase.co", service_key="svc",
+        trading_account_id="acct-1", trades=[_trade(1), _trade(2)],
+    )
+    assert seen["status"]["last_sync_summary"] is None
+
+
+def test_record_sync_success_says_nothing_changed():
+    client, seen = _ingest_client([])
+    record_sync_success(
+        client, supabase_url="https://example.supabase.co", service_key="svc",
+        trading_account_id="acct-1",
+    )
+    assert seen["status"]["last_sync_summary"] == {"new": 0, "updated": 0}
+    assert seen["status"]["last_sync_error"] is None
+
+
+def test_sync_summary():
+    assert sync_summary(0, 0) == {"new": 0, "updated": 0}
+    assert sync_summary(5, 5) == {"new": 5, "updated": 0}
+    assert sync_summary(3, 1) == {"new": 1, "updated": 2}
+    assert sync_summary(None, 1) is None
+    assert sync_summary(3, None) is None
