@@ -1,4 +1,4 @@
-# Deploy refresh on the Windows bridge VM.
+﻿# Deploy refresh on the Windows bridge VM.
 # Called by GitHub Actions after syncing app code (preserves .env / .venv / MT5).
 $ErrorActionPreference = "Stop"
 $Log = "C:\finhubkh\deploy-remote.log"
@@ -184,6 +184,33 @@ if (-not (Restart-NamedTask "FinhubkhMt5Worker")) {
     Log "Starting workers.supervisor detached (no FinhubkhMt5Worker task)"
     $supPid = Start-DetachedProcess $VenvPy "-m workers.supervisor" $Root
     Log ("Detached supervisor pid={0}" -f $supPid)
+  }
+}
+
+# 4b) Restart Trade Pool (127.0.0.1:8790) when idle so terminal session & copy upgrades go live
+Log "Checking FinhubkhMt5TradePool (port 8790)"
+$poolTask = Get-ScheduledTask -TaskName "FinhubkhMt5TradePool" -ErrorAction SilentlyContinue
+if ($poolTask -and $poolTask.State -ne "Disabled") {
+  $activeSessions = 0
+  try {
+    $poolHealth = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8790/health -TimeoutSec 4).Content | ConvertFrom-Json
+    if ($poolHealth.active_sessions) { $activeSessions = [int]$poolHealth.active_sessions }
+  } catch {
+    $activeSessions = 0
+  }
+  if ($activeSessions -eq 0) {
+    Log "Restarting FinhubkhMt5TradePool (0 active sessions)"
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine -like "*trading.trade_pool_server*" } |
+      ForEach-Object {
+        Log ("Stop trade_pool_server pid={0}" -f $_.ProcessId)
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+      }
+    Stop-ListenersOnPort 8790
+    Start-Sleep -Seconds 2
+    Restart-NamedTask "FinhubkhMt5TradePool" | Out-Null
+  } else {
+    Log ("Skip FinhubkhMt5TradePool restart ({0} active trading sessions live)" -f $activeSessions)
   }
 }
 
