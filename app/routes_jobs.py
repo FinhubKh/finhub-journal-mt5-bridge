@@ -1,4 +1,5 @@
 import html
+import logging
 from datetime import datetime, timezone
 
 import httpx
@@ -20,19 +21,22 @@ from workers.telegram_alert import send_telegram_alert
 from workers.terminal_lock import lock_key_for_terminal
 from workers.terminal_map import list_terminal_slots
 
+log = logging.getLogger(__name__)
 router = APIRouter()
+
+_ACCOUNT_ID_PATTERN = r"^[a-zA-Z0-9_-]+$"
 
 
 class SyncJobBody(BaseModel):
     """Workers load credentials from Supabase — never accept passwords on the wire."""
 
     model_config = ConfigDict(extra="forbid")
-    trading_account_id: str = Field(min_length=1)
+    trading_account_id: str = Field(min_length=1, max_length=64, pattern=_ACCOUNT_ID_PATTERN)
 
 
 class VerifyJobBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    trading_account_id: str = Field(min_length=1)
+    trading_account_id: str = Field(min_length=1, max_length=64, pattern=_ACCOUNT_ID_PATTERN)
 
 
 class BacktestJobBody(BaseModel):
@@ -168,7 +172,8 @@ def _account_prefers_front_queue(settings, trading_account_id: str) -> bool:
                 trading_account_id=trading_account_id,
             )
         return bool(creds and creds.get("cashflow_backfill_done_at"))
-    except Exception:
+    except Exception as exc:
+        log.warning("Priority check failed account=%s: %s", trading_account_id, exc)
         return False
 
 
@@ -205,8 +210,8 @@ def _mark_job_queued(
                     trading_account_id=trading_account_id,
                     stage=stage,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Failed setting queued stage=%s account=%s: %s", stage, trading_account_id, exc)
     return result
 
 
@@ -404,8 +409,8 @@ def job_result(
                             trading_account_id=str(account_id),
                             stage=f"queued:{ahead}",
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Failed updating queued stage account=%s: %s", account_id, exc)
     return result
 
 

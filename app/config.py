@@ -1,5 +1,9 @@
+import re
+
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_HEX_KEY_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
 
 
 class Settings(BaseSettings):
@@ -112,3 +116,39 @@ def get_settings() -> Settings:
     if settings.supabase_url:
         object.__setattr__(settings, "supabase_url", settings.supabase_url.rstrip("/"))
     return settings
+
+
+def validate_config(settings: Settings) -> list[str]:
+    """Validate worker/supervisor settings at startup.
+
+    Raises ValueError for fatal misconfiguration; returns non-fatal warnings.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not settings.supabase_url:
+        errors.append("SUPABASE_URL is required")
+    elif not settings.supabase_url.startswith(("https://", "http://")):
+        errors.append(f"Invalid SUPABASE_URL (expected http:// or https://): {settings.supabase_url}")
+
+    if not settings.supabase_service_role_key:
+        errors.append("SUPABASE_SERVICE_ROLE_KEY is required")
+
+    key = (settings.investor_cred_encryption_key or "").strip()
+    if not key:
+        warnings.append("INVESTOR_CRED_ENCRYPTION_KEY is not set — workers cannot decrypt Supabase credentials")
+    elif not _HEX_KEY_RE.match(key):
+        errors.append("INVESTOR_CRED_ENCRYPTION_KEY must be a 64-character hex string")
+
+    if int(settings.worker_pool_size) < 1:
+        errors.append(f"WORKER_POOL_SIZE must be >= 1 (got {settings.worker_pool_size})")
+
+    if int(settings.processing_stale_seconds) < 1:
+        errors.append(f"PROCESSING_STALE_SECONDS must be >= 1 (got {settings.processing_stale_seconds})")
+
+    if not settings.mt5_terminal_path and not settings.mt5_terminal_map_path:
+        warnings.append("Neither MT5_TERMINAL_PATH nor MT5_TERMINAL_MAP_PATH is configured")
+
+    if errors:
+        raise ValueError("Invalid bridge configuration:\n- " + "\n- ".join(errors))
+    return warnings

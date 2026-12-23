@@ -1,3 +1,5 @@
+import logging
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -14,6 +16,8 @@ from workers.supabase_client import (
     upsert_trades,
 )
 from workers.trade_map import deals_to_cashflows, deals_to_trades
+
+log = logging.getLogger(__name__)
 
 LOGIN_FAILED_MSG = "Login failed — check broker server, MetaTrader login, and investor password"
 # The bridge's own terminal failed (IPC, launch, companion EA) — not the user's credentials.
@@ -399,13 +403,27 @@ def run_sync_job(
     cashflow_backfill = False
     schedule_deep_backfill = False
     failure = ("", None)
+    t_start = time.monotonic()
+    stages: dict[str, float] = {}
+
+    def _log_timings(ok: bool) -> None:
+        total = round(time.monotonic() - t_start, 2)
+        stage_str = " ".join(f"{k}={v:.2f}s" for k, v in stages.items())
+        log.info(
+            "sync timings account=%s kind=%s ok=%s total=%.2fs%s",
+            trading_account_id,
+            sync_kind,
+            ok,
+            total,
+            f" {stage_str}" if stage_str else "",
+        )
 
     def _store(result: dict) -> dict:
         if redis_client is not None and job_id:
             try:
                 set_job_result(redis_client, queue_key, job_id, result)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Failed storing job result job_id=%s account=%s: %s", job_id, trading_account_id, exc)
         return result
 
     def _mark_backfill_done() -> None:
@@ -418,8 +436,8 @@ def run_sync_job(
                 service_key=service_key,
                 trading_account_id=trading_account_id,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Failed marking cashflow backfill done account=%s: %s", trading_account_id, exc)
 
     try:
         # Resolve sync window + stage updates outside the terminal lock so
@@ -432,8 +450,9 @@ def run_sync_job(
                 trading_account_id=trading_account_id,
                 stage="connecting",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Failed setting connecting stage account=%s: %s", trading_account_id, exc)
+        t_window = time.monotonic()
         date_from, date_to, sync_kind, cashflow_backfill, schedule_deep_backfill = _resolve_sync_window(
             http,
             supabase_url=supabase_url,
@@ -442,15 +461,19 @@ def run_sync_job(
             lookback_days=lookback_days,
             backfill_days=backfill_days,
         )
+        stages["window"] = time.monotonic() - t_window
 
         if redis_client is not None:
+            t_lock = time.monotonic()
             lock = RedisLock(
                 redis_client,
                 lock_key,
                 ttl_seconds=lock_ttl_seconds,
                 wait_seconds=lock_wait_seconds,
             )
-            if not lock.acquire():
+            acquired = lock.acquire()
+            stages["lock_wait"] = time.monotonic() - t_lock
+            if not acquired:
                 # The worker requeues this job — show it as waiting, not "connecting".
                 try:
                     set_sync_stage(
@@ -460,13 +483,15 @@ def run_sync_job(
                         trading_account_id=trading_account_id,
                         stage="queued",
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Failed resetting queued stage account=%s: %s", trading_account_id, exc)
+                _log_timings(ok=False)
                 return _store(_sync_result(job, ok=False, error="mt5_lock_timeout"))
 
         # Hold the lock only for terminal I/O so another worker can write to DB
         # while this process completes HTTP upserts.
         try:
+            t_init = time.monotonic()
             login_ok = bool(
                 mt5.initialize(
                     terminal_path,
@@ -476,6 +501,7 @@ def run_sync_job(
                     timeout_ms=init_timeout_ms,
                 )
             )
+            stages["init"] = time.monotonic() - t_init
             if not login_ok:
                 failure = _login_failure(mt5)
             if login_ok:
@@ -487,11 +513,12 @@ def run_sync_job(
                         trading_account_id=trading_account_id,
                         stage="fetching_history",
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Failed setting fetching_history stage account=%s: %s", trading_account_id, exc)
                 if lock is not None:
                     lock.refresh()
                 on_chunk = lock.refresh if lock is not None else None
+                t_fetch = time.monotonic()
                 deals = mt5.history_deals(date_from, date_to, on_chunk=on_chunk)
                 deals = _merge_missing_entry_deals(
                     deals or [],
@@ -501,6 +528,7 @@ def run_sync_job(
                     backfill_days=backfill_days,
                     on_chunk=on_chunk,
                 )
+                stages["fetch"] = time.monotonic() - t_fetch
         finally:
             _shutdown_terminal(mt5, keep_alive=keep_alive and login_ok)
             if lock is not None:
@@ -516,6 +544,7 @@ def run_sync_job(
                 trading_account_id=trading_account_id,
                 error=msg,
             )
+            _log_timings(ok=False)
             return _store(_sync_result(job, ok=False, error=msg, error_code=error_code))
 
         trades = deals_to_trades(deals or [])
@@ -531,9 +560,10 @@ def run_sync_job(
                         service_key=service_key,
                         trading_account_id=trading_account_id,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Failed recording empty sync success account=%s: %s", trading_account_id, exc)
                 _mark_backfill_done()
+                _log_timings(ok=True)
                 return _store(
                     _sync_result(
                         job,
@@ -568,6 +598,7 @@ def run_sync_job(
                 trading_account_id=trading_account_id,
                 error=msg,
             )
+            _log_timings(ok=False)
             return _store(_sync_result(job, ok=False, error=error_code))
 
         try:
@@ -578,8 +609,9 @@ def run_sync_job(
                 trading_account_id=trading_account_id,
                 stage="saving_trades",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Failed setting saving_trades stage account=%s: %s", trading_account_id, exc)
+        t_upsert = time.monotonic()
         count = 0
         if trades:
             saved = upsert_trades(
@@ -606,7 +638,9 @@ def run_sync_job(
                 cashflows=cashflows,
             )
             count += saved_cash.get("inserted", len(cashflows))
+        stages["upsert"] = time.monotonic() - t_upsert
         _mark_backfill_done()
+        _log_timings(ok=True)
         return _store(
             _sync_result(
                 job,
@@ -616,6 +650,7 @@ def run_sync_job(
             )
         )
     except Exception as exc:
+        log.exception("Unexpected sync error account=%s job_id=%s", trading_account_id, job_id)
         msg = f"Broker server didn't respond, try again ({type(exc).__name__})"
         try:
             record_sync_error(
@@ -625,8 +660,9 @@ def run_sync_job(
                 trading_account_id=trading_account_id,
                 error=msg,
             )
-        except Exception:
-            pass
+        except Exception as record_exc:
+            log.error("Failed recording sync error account=%s: %s", trading_account_id, record_exc)
+        _log_timings(ok=False)
         return _store(_sync_result(job, ok=False, error=msg))
     finally:
         if lock is not None:

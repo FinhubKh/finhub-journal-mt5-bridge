@@ -4,7 +4,7 @@ import time
 
 import httpx
 
-from app.config import get_settings
+from app.config import get_settings, validate_config
 from jobqueue.redis_client import make_redis
 from jobqueue.redis_queue import ack_job, claim_job, enqueue_job, recover_stale_processing
 from workers.credentials import CredentialsError, resolve_job_credentials
@@ -75,6 +75,7 @@ class _JobPulse:
 
 
 MT4_NOT_CONFIGURED = "MT4 sync is not available on this bridge: no MT4 terminal is configured"
+MT5_NOT_CONFIGURED = "MT5 sync is not available on this bridge: no MT5 terminal is configured"
 
 
 class TerminalNotConfigured(RuntimeError):
@@ -98,7 +99,9 @@ def pick_job_terminal(job: dict, platform: str, settings, redis_client) -> str:
         if not path:
             raise TerminalNotConfigured(MT4_NOT_CONFIGURED)
         return path
-    return pick_terminal_path(
+    if not settings.mt5_terminal_path and not settings.mt5_terminal_map_path:
+        raise TerminalNotConfigured(MT5_NOT_CONFIGURED)
+    path = pick_terminal_path(
         str(job.get("server") or ""),
         platform="mt5",
         default_path=settings.mt5_terminal_path,
@@ -107,6 +110,9 @@ def pick_job_terminal(job: dict, platform: str, settings, redis_client) -> str:
         fallback_lock_key=settings.mt5_lock_key,
         login=job.get("login"),
     )
+    if not path:
+        raise TerminalNotConfigured(MT5_NOT_CONFIGURED)
+    return path
 
 
 def fail_job(redis_client, http, settings, job: dict, *, job_type: str, error: str, log) -> None:
@@ -169,16 +175,20 @@ def main() -> None:
 
     worker_id = os.environ.get("WORKER_ID", "0")
     log = get_logger(f"worker-{worker_id}")
-    # Terminal launch / login / history-settle timings go to this worker's log too.
-    pipe_log = logging.getLogger("workers.mt5_pipe_client")
-    pipe_log.setLevel(logging.INFO)
-    pipe_log.propagate = False
-    for handler in log.handlers:
-        pipe_log.addHandler(handler)
+    # Terminal launch / login / history-settle and sync stage timings go to this worker's log too.
+    for logger_name in ("workers.mt5_pipe_client", "workers.mt5_worker"):
+        sub_log = logging.getLogger(logger_name)
+        sub_log.setLevel(logging.INFO)
+        sub_log.propagate = False
+        for handler in log.handlers:
+            sub_log.addHandler(handler)
 
     settings = get_settings()
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        raise SystemExit("Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env")
+    try:
+        for warn in validate_config(settings):
+            log.warning("Config warning: %s", warn)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
 
     client = make_redis(settings.redis_url)
     # Direct named-pipe client — MetaTrader5.pyd handshake times out on this host
@@ -187,16 +197,20 @@ def main() -> None:
     mt4 = MetaTrader4Adapter()
     log.info("Worker %s started (pid=%s, mt5=pipe)", worker_id, os.getpid())
 
+    # Only recover genuinely stale processing jobs here (not max_age_seconds=0):
+    # multiple workers share this pool, so a single restarted worker must not steal
+    # active in-flight jobs from healthy sibling workers. Full clean-boot recovery
+    # runs once in supervisor.py before spawning the pool.
     try:
         n = recover_stale_processing(
             client,
             settings.redis_queue_key,
-            max_age_seconds=0,
+            max_age_seconds=settings.processing_stale_seconds,
         )
         if n:
-            log.warning("Requeued %s leftover processing job(s) on startup", n)
+            log.warning("Requeued %s stale processing job(s) on startup", n)
     except Exception:
-        log.exception("Failed recovering leftover processing jobs on startup")
+        log.exception("Failed recovering stale processing jobs on startup")
 
     last_recover = 0.0
     pulse: _JobPulse | None = None

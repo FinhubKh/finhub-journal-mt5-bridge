@@ -3,7 +3,7 @@ import subprocess
 import sys
 import time
 
-from app.config import get_settings
+from app.config import get_settings, validate_config
 from workers.logging_setup import get_logger
 from workers.telegram_alert import send_telegram_alert
 
@@ -168,8 +168,23 @@ class _AutoSync:
             self._http.close()
 
 
+def _recover_leftover_processing(settings, redis_client=None) -> int:
+    """Clean-boot recovery before spawning workers (0 workers running -> safe with max_age=0)."""
+    from jobqueue.redis_client import make_redis
+    from jobqueue.redis_queue import recover_stale_processing
+
+    client = redis_client or make_redis(settings.redis_url)
+    return recover_stale_processing(client, settings.redis_queue_key, max_age_seconds=0)
+
+
 def main() -> None:
     settings = get_settings()
+    try:
+        for warn in validate_config(settings):
+            log.warning("Config warning: %s", warn)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
     pool_size = int(os.environ.get("WORKER_POOL_SIZE", settings.worker_pool_size))
     workers: list[subprocess.Popen] = []
     auto_sync = _AutoSync(settings)
@@ -180,6 +195,12 @@ def main() -> None:
         settings.auto_sync_enabled,
         settings.auto_sync_interval_minutes,
     )
+    try:
+        requeued = _recover_leftover_processing(settings)
+        if requeued:
+            log.warning("Requeued %d leftover processing job(s) before starting worker pool", requeued)
+    except Exception:
+        log.exception("Failed recovering leftover processing jobs on supervisor startup")
     try:
         while True:
             while len(workers) < pool_size:

@@ -937,3 +937,35 @@ def test_incremental_sync_buffers_date_to_for_broker_timezones_and_pulls_missing
     assert row["ticket"] == 500
     assert row["entry_price"] == 3600.0
     assert row["pnl_usd"] == 187.0  # 200 - 3 - 4 - 1 - 4 - 1
+
+
+def test_run_sync_job_logs_unexpected_error_record_failure_and_timings(caplog):
+    import logging
+
+    class ExplodingMt5(FakeMt5):
+        def history_deals(self, date_from, date_to, on_chunk=None):
+            raise RuntimeError("pipe reset mid-fetch")
+
+    def failing_supabase(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            return httpx.Response(500, text="supabase down")
+        return httpx.Response(200, json=[])
+
+    client = httpx.Client(transport=httpx.MockTransport(failing_supabase))
+    with caplog.at_level(logging.INFO, logger="workers.mt5_worker"):
+        result = run_sync_job(
+            job={"job_id": "j-err", "trading_account_id": "a1", "login": "1", "password": "p", "server": "S"},
+            mt5=ExplodingMt5(),
+            http=client,
+            supabase_url="https://example.supabase.co",
+            service_key="svc",
+            terminal_path="C:/mt5/terminal64.exe",
+            lookback_days=90,
+        )
+
+    assert result["ok"] is False
+    assert "RuntimeError" in result["error"]
+    messages = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Unexpected sync error account=a1 job_id=j-err" in messages
+    assert "Failed recording sync error account=a1" in messages
+    assert "sync timings account=a1" in messages

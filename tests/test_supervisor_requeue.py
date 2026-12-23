@@ -208,3 +208,124 @@ def test_fail_job_verify_skips_account_error_but_still_acks():
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         fail_job(redis, http, _Settings(), job, job_type="verify", error="x", log=_Log())
     assert redis.lists["q:processing"] == []
+
+
+def test_pick_job_terminal_mt5_without_terminal_raises_not_configured():
+    import pytest
+
+    from workers.run_worker import TerminalNotConfigured, pick_job_terminal
+
+    class _NoMt5Settings(_Settings):
+        mt5_terminal_path = ""
+        mt5_terminal_map_path = ""
+
+    with pytest.raises(TerminalNotConfigured):
+        pick_job_terminal({"server": "Exness-MT5Real"}, "mt5", _NoMt5Settings(), redis_client=None)
+
+
+def test_recover_leftover_processing_requeues_orphans_on_supervisor_boot():
+    import json
+    import time as _time
+
+    from workers.supervisor import _recover_leftover_processing
+
+    class _BootRedis:
+        def __init__(self):
+            self.kv = {}
+            self.lists = {"q": [], "q:processing": []}
+            self.sets = {"q:pending": set()}
+            self.hashes = {"q:latest": {}, "q:processing_meta": {}}
+
+        def hgetall(self, key):
+            return dict(self.hashes.get(key, {}))
+
+        def hget(self, key, field):
+            return self.hashes.get(key, {}).get(field)
+
+        def hset(self, key, field, value):
+            self.hashes.setdefault(key, {})[field] = value
+
+        def hdel(self, key, field):
+            self.hashes.get(key, {}).pop(field, None)
+
+        def sadd(self, key, member):
+            s = self.sets.setdefault(key, set())
+            if member in s:
+                return 0
+            s.add(member)
+            return 1
+
+        def rpush(self, key, value):
+            self.lists.setdefault(key, []).append(value)
+
+        def lrem(self, key, _count, value):
+            items = self.lists.get(key, [])
+            if value in items:
+                items.remove(value)
+                return 1
+            return 0
+
+        def delete(self, key):
+            self.kv.pop(key, None)
+
+    r = _BootRedis()
+    marker = {"job_id": "j1", "trading_account_id": "a1", "job_type": "sync"}
+    r.lists["q:processing"].append(json.dumps(marker))
+    r.hashes["q:processing_meta"]["j1"] = json.dumps(
+        {"claimed_at": _time.time(), "marker": marker, "job": marker}
+    )
+
+    requeued = _recover_leftover_processing(_Settings(), redis_client=r)
+    assert requeued == 1
+    assert len(r.lists["q"]) == 1
+    assert r.lists["q:processing"] == []
+
+
+def test_validate_config_errors_and_warnings():
+    import pytest
+
+    from app.config import Settings, validate_config
+
+    base = Settings(_env_file=None)
+
+    with pytest.raises(ValueError, match="SUPABASE_URL is required"):
+        validate_config(base.model_copy(update={"supabase_url": "", "supabase_service_role_key": "svc"}))
+
+    with pytest.raises(ValueError, match="Invalid SUPABASE_URL"):
+        validate_config(base.model_copy(update={"supabase_url": "ftp://bad", "supabase_service_role_key": "svc"}))
+
+    with pytest.raises(ValueError, match="64-character hex"):
+        validate_config(
+            base.model_copy(
+                update={
+                    "supabase_url": "https://example.supabase.co",
+                    "supabase_service_role_key": "svc",
+                    "investor_cred_encryption_key": "not-hex",
+                }
+            )
+        )
+
+    warnings = validate_config(
+        base.model_copy(
+            update={
+                "supabase_url": "https://example.supabase.co",
+                "supabase_service_role_key": "svc",
+                "investor_cred_encryption_key": "",
+                "mt5_terminal_path": "",
+                "mt5_terminal_map_path": "",
+            }
+        )
+    )
+    assert len(warnings) == 2
+
+    clean = validate_config(
+        base.model_copy(
+            update={
+                "supabase_url": "https://example.supabase.co",
+                "supabase_service_role_key": "svc",
+                "investor_cred_encryption_key": "a" * 64,
+                "mt5_terminal_path": "C:/mt5/terminal64.exe",
+            }
+        )
+    )
+    assert clean == []

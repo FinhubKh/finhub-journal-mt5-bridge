@@ -379,3 +379,36 @@ def test_jobs_backtest_rejects_invalid_ea_path():
     )
     assert ok.status_code == 202
     assert ok.json()["job_id"]
+
+
+def test_jobs_sync_and_verify_validate_account_id_and_forbid_passwords():
+    app = create_app(
+        redis_client=FakeRedis(),
+        settings_overrides={
+            "bridge_service_token": "tok",
+            "redis_queue_key": "q",
+        },
+    )
+    client = TestClient(app)
+
+    for endpoint in ("/jobs/sync", "/jobs/verify"):
+        bad_chars = client.post(
+            endpoint,
+            headers={"x-bridge-token": "tok"},
+            json={"trading_account_id": "../etc/passwd"},
+        )
+        assert bad_chars.status_code == 422
+
+        too_long = client.post(
+            endpoint,
+            headers={"x-bridge-token": "tok"},
+            json={"trading_account_id": "a" * 65},
+        )
+        assert too_long.status_code == 422
+
+        with_pwd = client.post(
+            endpoint,
+            headers={"x-bridge-token": "tok"},
+            json={"trading_account_id": "acct-1", "investor_password": "secret"},
+        )
+        assert with_pwd.status_code == 422
