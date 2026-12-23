@@ -16,6 +16,7 @@ from jobqueue.redis_queue import (
     set_job_result,
 )
 from workers.supabase_client import fetch_investor_credentials, set_sync_stage
+from workers.telegram_alert import send_telegram_alert
 from workers.terminal_lock import lock_key_for_terminal
 from workers.terminal_map import list_terminal_slots
 
@@ -213,12 +214,21 @@ def _mark_job_queued(
 def health(request: Request, response: Response):
     """Public liveness probe — no Redis/queue/path details (CI + Cloudflare)."""
     redis_ok = True
+    redis_err = ""
     try:
         request.app.state.redis.ping()
-    except Exception:
+    except Exception as exc:
         redis_ok = False
+        redis_err = str(exc)
     if not redis_ok:
         response.status_code = 503
+        send_telegram_alert(
+            request.app.state.settings,
+            key="api:redis_down",
+            title="Redis unreachable on /health",
+            details=redis_err or "Redis ping failed",
+            severity="critical",
+        )
     return {
         "ok": redis_ok,
         "time": datetime.now(timezone.utc).isoformat(),
@@ -288,6 +298,26 @@ def create_verify_job(
 ):
     _require_bridge_token(request, x_bridge_token)
     settings = request.app.state.settings
+    if settings.worker_heartbeat_key:
+        alive = _workers_alive(request.app.state.redis, settings.worker_heartbeat_key)
+        if not alive:
+            reason = (
+                "No worker heartbeat in Redis"
+                if alive is False
+                else "Redis unreachable while checking worker heartbeat"
+            )
+            send_telegram_alert(
+                settings,
+                key="api:verify_workers_offline",
+                title="Verify rejected — bridge worker offline",
+                details=f"account={body.trading_account_id}\nreason={reason}",
+                severity="critical",
+                redis_client=request.app.state.redis if alive is False else None,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Bridge worker is temporarily offline — please try again shortly.",
+            )
     payload = {
         "trading_account_id": body.trading_account_id,
         "job_type": "verify",

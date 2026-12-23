@@ -254,6 +254,7 @@ def test_jobs_sync_reports_queue_ahead_for_second_job():
 
 def test_jobs_verify_enqueues_and_marks_pending():
     fake = FakeRedis()
+    fake.setex("finhubkh:mt5:worker_heartbeat", 60, "0:1700000000")
     app = create_app(
         redis_client=fake,
         settings_overrides={
@@ -273,6 +274,26 @@ def test_jobs_verify_enqueues_and_marks_pending():
     assert len(fake.lists["q"]) == 1
     pending = fake.kv[f"q:result:{body['job_id']}"]
     assert '"pending"' in pending
+
+
+def test_jobs_verify_returns_503_when_workers_offline():
+    fake = FakeRedis()
+    app = create_app(
+        redis_client=fake,
+        settings_overrides={
+            "bridge_service_token": "tok",
+            "redis_queue_key": "q",
+        },
+    )
+    client = TestClient(app)
+    res = client.post(
+        "/jobs/verify",
+        headers={"x-bridge-token": "tok"},
+        json={"trading_account_id": "a1"},
+    )
+    assert res.status_code == 503
+    assert "offline" in res.json()["detail"].lower()
+    assert fake.lists.get("q") in (None, [])
 
 
 def test_jobs_result_returns_stored_payload():

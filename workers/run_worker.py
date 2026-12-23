@@ -11,6 +11,7 @@ from workers.credentials import CredentialsError, resolve_job_credentials
 from workers.logging_setup import get_logger
 from workers.mt5_worker import TERMINAL_ERROR_CODE, run_sync_job, run_verify_job
 from workers.supabase_client import record_sync_error
+from workers.telegram_alert import send_telegram_alert
 from workers.terminal_lock import lock_key_for_terminal
 from workers.terminal_map import pick_terminal_path, remember_slot_login
 
@@ -227,8 +228,16 @@ def main() -> None:
 
             try:
                 job = claim_job(client, settings.redis_queue_key, timeout=5)
-            except Exception:
+            except Exception as exc:
                 log.exception("Failed claiming next job")
+                send_telegram_alert(
+                    settings,
+                    key="worker:redis_claim_error",
+                    title="Worker failed claiming job from Redis",
+                    details=f"worker={worker_id}\n{type(exc).__name__}: {exc}",
+                    severity="critical",
+                    http=http,
+                )
                 time.sleep(1)
                 continue
             if not job:
@@ -510,8 +519,21 @@ def main() -> None:
                         }
                     )
                     enqueue_job(client, settings.redis_queue_key, retry)
-            except Exception:
+            except Exception as exc:
                 log.exception("Unhandled error processing %s job account=%s", job_type, account_id)
+                send_telegram_alert(
+                    settings,
+                    key=f"worker:unhandled:{job_type}",
+                    title=f"Unhandled error in {job_type} job",
+                    details=(
+                        f"worker={worker_id} account={account_id}\n"
+                        f"server={job.get('server')} platform={platform}\n"
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                    severity="error",
+                    redis_client=client,
+                    http=http,
+                )
                 if should_requeue(job):
                     safe = mark_requeue(
                         {

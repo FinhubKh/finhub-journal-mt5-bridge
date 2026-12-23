@@ -4,7 +4,14 @@ from datetime import timedelta
 
 # MT5 can drop or truncate a multi-year history_deals_get. Walk in slices.
 HISTORY_CHUNK_DAYS = 90
-CASH_DEAL_TYPES = (2, 3, 4, 5, 6, 12)
+# Non-trade MT5 ledger deal types:
+# 2=BALANCE, 3=CREDIT, 4=CHARGE, 5=CORRECTION, 6=BONUS,
+# 7=COMMISSION, 8=COMMISSION_DAILY, 9=COMMISSION_MONTHLY,
+# 10=COMMISSION_AGENT_DAILY, 11=COMMISSION_AGENT_MONTHLY,
+# 12=INTEREST, 15=DIVIDEND, 16=DIVIDEND_FRANKED, 17=TAX,
+# 18=SO_COMPENSATION, 19=SO_COMPENSATION_CREDIT
+CASH_DEAL_TYPES = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18, 19)
+TRADE_DEAL_TYPES = (0, 1)
 
 
 def _deal_type_int(value) -> int:
@@ -17,9 +24,9 @@ def _deal_type_int(value) -> int:
 
 
 def keep_history_deal(entry, deal_type) -> bool:
-    """Keep IN/OUT/INOUT/OUT_BY trades and balance/credit deals (any entry)."""
+    """Keep BUY/SELL trade deals (IN/OUT/INOUT/OUT_BY) and balance/ledger deals."""
     # DEAL_ENTRY_IN=0, OUT=1, INOUT=2 (reversal), OUT_BY=3
-    return entry in (0, 1, 2, 3) or deal_type in CASH_DEAL_TYPES
+    return (deal_type in TRADE_DEAL_TYPES and entry in (0, 1, 2, 3)) or deal_type in CASH_DEAL_TYPES
 
 
 def map_history_deal(d) -> dict:
@@ -37,6 +44,7 @@ def map_history_deal(d) -> dict:
         "profit": float(d.profit),
         "swap": float(d.swap),
         "commission": float(d.commission),
+        "fee": float(getattr(d, "fee", 0) or 0),
         "sl": float(getattr(d, "sl", 0) or 0),
         "comment": str(getattr(d, "comment", "") or ""),
         "time": d.time,

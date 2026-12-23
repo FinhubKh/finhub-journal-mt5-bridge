@@ -32,11 +32,12 @@ jobs:
         run: pytest -q
 
   deploy:
-    name: Deploy on yourmom (self-hosted)
+    name: Deploy on bridge host (self-hosted)
     needs: test
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    # Runs ON yourmom — no public SSH and no GitHub→Tailscale hop required.
-    runs-on: [self-hosted, Windows, yourmom, bridge]
+    # Shared label "bridge": yourmom today; GCP GCE runner (also labeled bridge + gcp-bridge)
+    # after cutover. Prefer a single online runner — drain yourmom when gcp-bridge is live.
+    runs-on: [self-hosted, Windows, bridge]
     steps:
       - uses: actions/checkout@v4
 

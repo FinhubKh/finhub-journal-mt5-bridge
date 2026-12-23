@@ -10,7 +10,7 @@
     "C:\\finhubkh\\mt5-portable\\terminal64.exe"
   ],
   "prefixes": {
-    "Lirunex": "C:\\finhubkh\\mt5-lirunex\\terminal64.exe",
+    "Lirunex": "C:\\finhubkh\\mt5-brokers\\lirunex\\terminal64.exe",
     "Exness-": "C:\\finhubkh\\mt5-brokers\\exness\\terminal64.exe",
     "XMGlobal": "C:\\finhubkh\\mt5-brokers\\xm\\terminal64.exe",
     "XM-": "C:\\finhubkh\\mt5-brokers\\xm\\terminal64.exe",

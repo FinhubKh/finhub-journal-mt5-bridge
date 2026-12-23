@@ -18,6 +18,7 @@ def _deal_fees(deal: dict) -> float:
         float(deal.get("profit") or 0)
         + float(deal.get("swap") or 0)
         + float(deal.get("commission") or 0)
+        + float(deal.get("fee") or 0)
     )
 
 
@@ -47,13 +48,28 @@ def _vwap_price(deals: list) -> float:
     return sum(float(d.get("price") or 0) * float(d.get("volume") or 0) for d in deals) / total_vol
 
 
-_CASH_DEAL_TYPES = {"2", "3", "4", "5", "6", "12"}
+_CASH_DEAL_TYPES = {
+    "2", "3", "4", "5", "6",
+    "7", "8", "9", "10", "11",
+    "12", "15", "16", "17", "18", "19",
+}
+_TRADE_DEAL_TYPES = {"buy", "sell"}
 _DEAL_TYPE_TO_OP = {
     "3": "credit",
     "4": "charge",
     "5": "correction",
     "6": "bonus",
+    "7": "charge",
+    "8": "charge",
+    "9": "charge",
+    "10": "charge",
+    "11": "charge",
     "12": "interest",
+    "15": "interest",
+    "16": "interest",
+    "17": "charge",
+    "18": "correction",
+    "19": "correction",
 }
 
 
@@ -65,7 +81,8 @@ def deals_to_trades(deals: list) -> list:
     """
     by_pos: dict = {}
     for d in deals:
-        if str(d.get("type") or "") in _CASH_DEAL_TYPES:
+        deal_type = str(d.get("type") or "").lower()
+        if deal_type in _CASH_DEAL_TYPES or deal_type not in _TRADE_DEAL_TYPES:
             continue
         pos_id = d["position_id"]
         bucket = by_pos.get(pos_id)
@@ -163,7 +180,7 @@ def deals_to_cashflows(deals: list) -> list:
         kind = str(d.get("type") or "")
         if kind not in _CASH_DEAL_TYPES:
             continue
-        amount = float(d.get("profit") or 0)
+        amount = _deal_fees(d)
         if amount == 0:
             continue
         when = _iso(d.get("time"))

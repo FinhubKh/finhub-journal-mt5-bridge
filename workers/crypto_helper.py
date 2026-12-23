@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import re
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -16,6 +17,17 @@ def _load_key(secret_hex: str) -> bytes:
     if not secret_hex or not HEX_KEY_RE.match(secret_hex):
         raise ValueError("Encryption key must be a 64-character hex string (32 bytes)")
     return bytes.fromhex(secret_hex)
+
+
+def encrypt_secret(plaintext: str, secret_hex: str) -> str:
+    """Encrypt plaintext into base64( iv[12] || authTag[16] || ciphertext )."""
+    key = _load_key(secret_hex)
+    iv = os.urandom(IV_LEN)
+    aesgcm = AESGCM(key)
+    ct_and_tag = aesgcm.encrypt(iv, str(plaintext).encode("utf-8"), None)
+    ciphertext = ct_and_tag[:-TAG_LEN]
+    auth_tag = ct_and_tag[-TAG_LEN:]
+    return base64.b64encode(iv + auth_tag + ciphertext).decode("ascii")
 
 
 def decrypt_secret(payload: str, secret_hex: str) -> str:

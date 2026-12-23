@@ -134,3 +134,34 @@ def test_exit_only_single_exit_points_at_the_position():
     assert trades[0]["ticket"] == 11
     assert trades[0]["entry_price"] == 0.0
     assert trades[0]["replaces_ticket"] == 50
+
+
+def test_deal_fee_is_included_in_trade_pnl():
+    deals = [
+        {"ticket": 1, "order": 10, "position_id": 99, "entry": "in", "type": "buy",
+         "symbol": "XAUUSD", "price": 2500.0, "volume": 1.0, "profit": 0, "swap": 0,
+         "commission": -3.5, "fee": -1.5, "time": "2026-01-01T10:00:00Z"},
+        {"ticket": 2, "order": 11, "position_id": 99, "entry": "out", "type": "sell",
+         "symbol": "XAUUSD", "price": 2510.0, "volume": 1.0, "profit": 100.0, "swap": -2.0,
+         "commission": -3.5, "fee": -1.5, "time": "2026-01-01T12:00:00Z"},
+    ]
+    trades = deals_to_trades(deals)
+    assert len(trades) == 1
+    assert trades[0]["pnl_raw"] == 88.0  # 100 - 2 - 3.5 - 1.5 - 3.5 - 1.5
+
+
+def test_commission_and_compensation_deals_go_to_cashflows_not_trades():
+    deals = [
+        {"ticket": 70, "order": 0, "position_id": 0, "entry": "in", "type": "7",
+         "symbol": "", "price": 0, "volume": 0, "profit": 0, "swap": 0,
+         "commission": -12.5, "fee": 0, "comment": "Daily commission", "time": "2026-01-01T23:59:00Z"},
+        {"ticket": 71, "order": 0, "position_id": 0, "entry": "in", "type": "18",
+         "symbol": "", "price": 0, "volume": 0, "profit": 45.0, "swap": 0,
+         "commission": 0, "fee": 0, "comment": "Zero balance compensation", "time": "2026-01-02T00:00:00Z"},
+    ]
+    assert deals_to_trades(deals) == []
+    flows = deals_to_cashflows(deals)
+    assert [(f["ticket"], f["op_type"], f["amount"]) for f in flows] == [
+        (70, "charge", -12.5),
+        (71, "correction", 45.0),
+    ]

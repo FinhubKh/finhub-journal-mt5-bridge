@@ -228,3 +228,59 @@ def test_load_map_accepts_utf8_bom(tmp_path: Path):
     map_path = tmp_path / "map.json"
     map_path.write_bytes(b"\xef\xbb\xbf" + ('{"default": "%s", "slots": [], "prefixes": {}}' % exe.as_posix()).encode())
     assert list_terminal_slots(default_path="", map_path=str(map_path)) == [str(exe)]
+
+
+def test_pick_terminal_path_never_falls_back_to_generic_slot_for_prefix_broker(tmp_path: Path):
+    """Branded broker terminals must wait on their lock instead of failing on generic MetaQuotes slots."""
+    exness = tmp_path / "exness" / "terminal64.exe"
+    slot1 = tmp_path / "slot1" / "terminal64.exe"
+    exness.parent.mkdir(); slot1.parent.mkdir()
+    exness.write_text("x"); slot1.write_text("x")
+    map_path = tmp_path / "map.json"
+    map_path.write_text(
+        f'''{{
+          "default": "{slot1.as_posix()}",
+          "slots": ["{slot1.as_posix()}"],
+          "prefixes": {{"Exness-": "{exness.as_posix()}"}}
+        }}''',
+        encoding="utf-8",
+    )
+    redis = _FakeRedis(held_keys={lock_key_for_terminal("mt5", str(exness), fallback_key="legacy")})
+    picked = pick_terminal_path(
+        "Exness-MT5Real28",
+        platform="mt5",
+        default_path=str(slot1),
+        map_path=str(map_path),
+        redis_client=redis,
+        fallback_lock_key="legacy",
+        login=12345,
+    )
+    assert picked == str(exness)
+
+
+def test_pick_terminal_path_balances_across_broker_prefix_list(tmp_path: Path):
+    ex1 = tmp_path / "exness1" / "terminal64.exe"
+    ex2 = tmp_path / "exness2" / "terminal64.exe"
+    generic = tmp_path / "slot1" / "terminal64.exe"
+    for p in (ex1, ex2, generic):
+        p.parent.mkdir()
+        p.write_text("x")
+    map_path = tmp_path / "map.json"
+    map_path.write_text(
+        f'''{{
+          "default": "{generic.as_posix()}",
+          "slots": ["{generic.as_posix()}"],
+          "prefixes": {{"Exness-": ["{ex1.as_posix()}", "{ex2.as_posix()}"]}}
+        }}''',
+        encoding="utf-8",
+    )
+    redis = _FakeRedis(held_keys={lock_key_for_terminal("mt5", str(ex1), fallback_key="legacy")})
+    picked = pick_terminal_path(
+        "Exness-MT5Real15",
+        platform="mt5",
+        default_path=str(generic),
+        map_path=str(map_path),
+        redis_client=redis,
+        fallback_lock_key="legacy",
+    )
+    assert picked == str(ex2)

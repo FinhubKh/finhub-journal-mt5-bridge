@@ -92,6 +92,19 @@ class Settings(BaseSettings):
     auto_sync_terminal_error_backoff_minutes: int = 60
     # Clear sync_stage left behind by a crashed/interrupted job.
     stale_sync_stage_minutes: int = 60
+    # Optional Telegram ops alerts (worker crashes, Redis failures, offline rejects).
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_alert_cooldown_seconds: int = 300
+    bridge_host_label: str = "finhubkh-mt5-bridge (GCP)"
+    # Local MT5 chart quote server (runs in isolated Session 1 process on 127.0.0.1:8787).
+    chart_relay_upstream_url: str = "http://127.0.0.1:8787"
+    # Local MT5 live trade-session pool manager (runs in isolated Session 1 process on 127.0.0.1:8790).
+    trade_pool_upstream_url: str = "http://127.0.0.1:8790"
+    chart_relay_allowed_origins: str = (
+        "https://desk.finhubkh.com,https://journal.finhubkh.com,"
+        "http://localhost:5173,http://127.0.0.1:5173"
+    )
 
 
 def get_settings() -> Settings:

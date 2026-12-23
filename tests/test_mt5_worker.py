@@ -851,3 +851,89 @@ def test_verify_ipc_timeout_reports_terminal_error():
     stored = get_job_result(redis_client, "q", "verify-9")
     assert "try again in a minute" in stored["error"]
     assert "investor password" not in stored["error"]
+
+
+def test_incremental_sync_buffers_date_to_for_broker_timezones_and_pulls_missing_entry():
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    recent_sync = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    entry_deal = {
+        "ticket": 100,
+        "order": 500,
+        "position_id": 500,
+        "entry": "in",
+        "type": "buy",
+        "symbol": "XAUUSD",
+        "price": 3600.0,
+        "volume": 0.2,
+        "profit": 0.0,
+        "swap": 0.0,
+        "commission": -4.0,
+        "fee": -1.0,
+        "time": (now - timedelta(days=5)).isoformat().replace("+00:00", "Z"),
+    }
+    exit_deal = {
+        "ticket": 101,
+        "order": 501,
+        "position_id": 500,
+        "entry": "out",
+        "type": "sell",
+        "symbol": "XAUUSD",
+        "price": 3610.0,
+        "volume": 0.2,
+        "profit": 200.0,
+        "swap": -3.0,
+        "commission": -4.0,
+        "fee": -1.0,
+        "time": (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+    }
+
+    class WindowedFakeMt5(FakeMt5):
+        def __init__(self):
+            super().__init__()
+            self.windows = []
+
+        def history_deals(self, date_from, date_to, on_chunk=None):
+            self.windows.append((date_from, date_to))
+            self.seen_date_from = date_from
+            self.seen_date_to = date_to
+            if len(self.windows) == 1:
+                return [exit_deal]
+            return [entry_deal]
+
+    saved = {}
+
+    def on_trades(request: httpx.Request):
+        saved["rows"] = json.loads(request.content.decode())
+
+    client = httpx.Client(
+        transport=_supabase_transport(
+            on_trades=on_trades,
+            last_synced_at=recent_sync,
+            cashflow_backfill_done_at=recent_sync,
+        )
+    )
+    mt5 = WindowedFakeMt5()
+    result = run_sync_job(
+        job={"trading_account_id": "a1", "login": "1", "password": "p", "server": "S"},
+        mt5=mt5,
+        http=client,
+        supabase_url="https://example.supabase.co",
+        service_key="svc",
+        terminal_path="C:/mt5/terminal64.exe",
+        lookback_days=90,
+        redis_client=FakeLockRedis(),
+        lock_wait_seconds=1,
+    )
+    assert result["ok"] is True
+    # Upper bound is buffered ahead of UTC so UTC+2/+3 brokers are never clipped.
+    assert mt5.windows[0][1] > now + timedelta(hours=12)
+    # Second fetch pulled the missing IN deal for swing position 500.
+    assert len(mt5.windows) == 2
+    assert len(saved["rows"]) == 1
+    row = saved["rows"][0]
+    assert row["ticket"] == 500
+    assert row["entry_price"] == 3600.0
+    assert row["pnl_usd"] == 187.0  # 200 - 3 - 4 - 1 - 4 - 1

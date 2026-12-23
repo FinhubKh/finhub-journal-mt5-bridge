@@ -84,11 +84,14 @@ def _resolve_sync_window(
     schedule_deep_backfill is True after a successful quick first sync so the worker
     can enqueue a normal-priority follow-up for the deep window.
     """
-    date_to = datetime.now(timezone.utc)
+    # MT5 deal timestamps use broker server time (often UTC+2 / UTC+3), so add a
+    # 1-day upper buffer to date_to so trades closed in the last few hours are never clipped.
+    now_utc = datetime.now(timezone.utc)
+    date_to = now_utc + timedelta(days=1)
     lookback = max(1, int(lookback_days or 90))
-    full_history_from = date_to - timedelta(days=lookback)
+    full_history_from = now_utc - timedelta(days=lookback)
     days = max(1, int(backfill_days or DEFAULT_HISTORY_BACKFILL_DAYS))
-    backfill_from = date_to - timedelta(days=days)
+    backfill_from = now_utc - timedelta(days=days)
     try:
         creds = fetch_investor_credentials(
             http,
@@ -296,6 +299,79 @@ def _sync_result(
     return payload
 
 
+def _positions_missing_entries(deals: list[dict]) -> set[int]:
+    """Position IDs that have closed OUT trade deals without any matching IN deal."""
+    ins: set[int] = set()
+    outs: set[int] = set()
+    for d in deals or []:
+        if str(d.get("type") or "").lower() not in ("buy", "sell"):
+            continue
+        pid = int(d.get("position_id") or 0)
+        if not pid:
+            continue
+        if d.get("entry") == "in":
+            ins.add(pid)
+        elif d.get("entry") == "out":
+            outs.add(pid)
+    return outs - ins
+
+
+def _merge_missing_entry_deals(
+    deals: list[dict],
+    *,
+    mt5,
+    date_from: datetime,
+    sync_kind: str,
+    backfill_days: int,
+    on_chunk=None,
+) -> list[dict]:
+    """Pull matching IN deals for swing positions opened before date_from.
+
+    Prevents incremental/short-window syncs from saving entry_price=0,
+    open_time=close_time, missing entry commissions, or ghost duplicate tickets.
+    """
+    if sync_kind == "backfill" or not deals:
+        return deals
+    missing = _positions_missing_entries(deals)
+    if not missing:
+        return deals
+
+    existing_tickets = {int(d.get("ticket") or 0) for d in deals}
+    merged = list(deals)
+    now_utc = datetime.now(timezone.utc)
+    max_backfill = max(365, int(backfill_days or DEFAULT_HISTORY_BACKFILL_DAYS))
+    earliest_allowed = now_utc - timedelta(days=max_backfill)
+
+    # First try a 365-day lookback before date_from; if any multi-year swing trades
+    # still lack entries, extend back to backfill_days.
+    windows: list[tuple[datetime, datetime]] = []
+    near_start = max(earliest_allowed, date_from - timedelta(days=365))
+    if near_start < date_from:
+        windows.append((near_start, date_from + timedelta(hours=1)))
+    if earliest_allowed < near_start:
+        windows.append((earliest_allowed, near_start + timedelta(hours=1)))
+
+    for win_start, win_end in windows:
+        if not missing:
+            break
+        try:
+            older = mt5.history_deals(win_start, win_end, on_chunk=on_chunk) or []
+        except Exception:
+            break
+        for d in older:
+            if str(d.get("type") or "").lower() not in ("buy", "sell"):
+                continue
+            if d.get("entry") != "in":
+                continue
+            pid = int(d.get("position_id") or 0)
+            tk = int(d.get("ticket") or 0)
+            if pid in missing and tk and tk not in existing_tickets:
+                existing_tickets.add(tk)
+                merged.append(d)
+        missing = _positions_missing_entries(merged)
+    return merged
+
+
 def run_sync_job(
     *,
     job,
@@ -417,6 +493,14 @@ def run_sync_job(
                     lock.refresh()
                 on_chunk = lock.refresh if lock is not None else None
                 deals = mt5.history_deals(date_from, date_to, on_chunk=on_chunk)
+                deals = _merge_missing_entry_deals(
+                    deals or [],
+                    mt5=mt5,
+                    date_from=date_from,
+                    sync_kind=sync_kind,
+                    backfill_days=backfill_days,
+                    on_chunk=on_chunk,
+                )
         finally:
             _shutdown_terminal(mt5, keep_alive=keep_alive and login_ok)
             if lock is not None:

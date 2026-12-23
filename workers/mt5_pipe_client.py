@@ -33,14 +33,19 @@ CMD_HISTORY_DEALS_TOTAL = 150
 # A terminal launched just now needs a few seconds before its pipe opens and a
 # few more to log in. Wait on those events instead of a fixed sleep.
 LAUNCH_PIPE_TIMEOUT_MS = 45000
+# A healthy already-running terminal answers its pipe almost immediately; fail
+# fast so a wedged/IPC-less process is killed and relaunched instead of hanging.
+EXISTING_PIPE_TIMEOUT_MS = 10000
 LOGIN_WAIT_S = 20.0
 LOGIN_POLL_S = 0.25
 KILL_WAIT_S = 5.0
+PIPE_GONE_WAIT_S = 2.0
+PIPE_SETTLE_AFTER_KILL_S = 0.25
 
 SYNCHRONIZE = 0x00100000
 
-HISTORY_SETTLE_PAUSE_S = 1.0
-HISTORY_SETTLE_MAX_READS = 5
+HISTORY_SETTLE_PAUSE_S = 1.5
+HISTORY_SETTLE_MAX_READS = 8
 
 log = logging.getLogger(__name__)
 
@@ -202,6 +207,7 @@ class Mt5PipeClient:
                 except Exception:
                     pass
             self._wait_pids_exit(pids, KILL_WAIT_S)
+            self._wait_pipe_gone(path, PIPE_GONE_WAIT_S)
             return
         # Fallback when we cannot resolve PIDs: never wipe sibling slots.
         if path:
@@ -238,6 +244,28 @@ class Mt5PipeClient:
                     _k32.CloseHandle(handle)
                 except Exception:
                     pass
+
+    @staticmethod
+    def _wait_pipe_gone(path: str, timeout_s: float = PIPE_GONE_WAIT_S) -> None:
+        """Wait until the killed terminal's named pipe disappears before relaunching.
+
+        Starting a new terminal64.exe while the previous instance's kernel pipe
+        handle is still tearing down can make MT5 boot with "IPC dispatcher not
+        started", leaving the process alive with no pipe.
+        """
+        if _k32 is None or not path:
+            return
+        name_w = ctypes.create_unicode_buffer(pipe_name_for_path(path))
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            _k32.SetLastError(0)
+            exists = bool(_k32.WaitNamedPipeW(name_w, 50))
+            err = _k32.GetLastError()
+            # ERROR_FILE_NOT_FOUND (2): pipe object is gone.
+            if not exists and err == 2:
+                time.sleep(PIPE_SETTLE_AFTER_KILL_S)
+                return
+            time.sleep(0.1)
 
     def _write_login_ini(self, path: str, login: int, password: str, server: str) -> Path:
         cfg_dir = Path(path).parent / "Config"
@@ -343,7 +371,12 @@ class Mt5PipeClient:
         if not self._open_pipe(name, timeout):
             self._set_error(-10005, "IPC timeout")
             return False
-        data = self._send(CMD_INITIALIZE, struct.pack("<I", 3) + _write_string("Python"))
+        try:
+            data = self._send(CMD_INITIALIZE, struct.pack("<I", 3) + _write_string("Python"))
+        except (OSError, TimeoutError) as exc:
+            self.shutdown()
+            self._set_error(-10005, f"IPC timeout ({exc})")
+            return False
         if len(data) >= 4:
             self._build = struct.unpack("<I", data[:4])[0]
         return True
@@ -393,6 +426,8 @@ class Mt5PipeClient:
         )
         t0 = time.time()
         if not self._connect_and_init(path, max(int(timeout), LAUNCH_PIPE_TIMEOUT_MS)):
+            log.warning("mt5 relaunch pipe unreachable path=%s; killing broken terminal", path)
+            self._kill_terminals(path)
             return False
         t_pipe = time.time() - t0
         info, ok = self._await_session(login, server)
@@ -437,9 +472,34 @@ class Mt5PipeClient:
                 server=server if need_creds else None,
                 restart=False,
             )
-            pipe_timeout = max(int(timeout), LAUNCH_PIPE_TIMEOUT_MS) if launched else timeout
+            pipe_timeout = (
+                max(int(timeout), LAUNCH_PIPE_TIMEOUT_MS)
+                if launched
+                else min(int(timeout), EXISTING_PIPE_TIMEOUT_MS)
+            )
             if not self._connect_and_init(path, pipe_timeout):
-                return False
+                if launched:
+                    # Fresh terminal never brought up its IPC pipe — kill it so later
+                    # jobs do not keep trying to reuse a dead-IPC process.
+                    log.warning("mt5 launch pipe unreachable path=%s; killing broken terminal", path)
+                    self._kill_terminals(path)
+                    return False
+                # Already-running terminal has no working IPC (e.g. "IPC dispatcher
+                # not started" or wedged). Kill and relaunch it once to self-heal.
+                log.warning("mt5 running terminal pipe unreachable path=%s; restarting", path)
+                if need_creds:
+                    if not self._relaunch_and_login(
+                        path, int(login), password, server, portable=portable, timeout=timeout
+                    ):
+                        return False
+                    self._set_error(0, "Success")
+                    return True
+                self._start_terminal(path, portable=portable, restart=True)
+                if not self._connect_and_init(path, max(int(timeout), LAUNCH_PIPE_TIMEOUT_MS)):
+                    self._kill_terminals(path)
+                    return False
+                self._set_error(0, "Success")
+                return True
 
             if need_creds:
                 if launched:
@@ -718,7 +778,12 @@ class MetaTrader5PipeAdapter:
         self._client.shutdown()
 
     def history_deals(self, date_from, date_to, on_chunk: Callable | None = None) -> list[dict]:
-        from workers.mt5_adapter import keep_history_deal, map_history_deal, HISTORY_CHUNK_DAYS
+        from workers.mt5_adapter import (
+            HISTORY_CHUNK_DAYS,
+            _deal_type_int,
+            keep_history_deal,
+            map_history_deal,
+        )
         from datetime import timedelta
 
         chunk = timedelta(days=HISTORY_CHUNK_DAYS)
@@ -740,22 +805,69 @@ class MetaTrader5PipeAdapter:
 
         raw = fetch()
         if self._settle_history:
-            # Right after a login the terminal may still be downloading history.
+            # Right after a login/relaunch MT5 may serve stale local cache while still
+            # downloading recent deals from the broker. Re-read until settled; on full
+            # history fetches also verify deal ledger sum against account_info().balance.
+            expected_balance: float | None = None
+            is_full_window = False
+            try:
+                is_full_window = (date_to - date_from).days >= 365
+            except Exception:
+                is_full_window = False
+            acct_fn = getattr(self._client, "account_info", None)
+            has_account_info = callable(acct_fn)
+            if is_full_window and has_account_info:
+                try:
+                    info = acct_fn()
+                    if info is not None and getattr(info, "balance", None) is not None:
+                        expected_balance = float(info.balance)
+                except Exception:
+                    expected_balance = None
+
+            def _ledger_matches(items: list) -> bool:
+                if expected_balance is None:
+                    return True
+                total = sum(
+                    float(getattr(d, "profit", 0) or 0)
+                    + float(getattr(d, "swap", 0) or 0)
+                    + float(getattr(d, "commission", 0) or 0)
+                    + float(getattr(d, "fee", 0) or 0)
+                    for d in items
+                )
+                return abs(total - expected_balance) <= 0.05
+
             counts = [len(raw)]
+            stable = 0
+            grew = False
             for _ in range(HISTORY_SETTLE_MAX_READS):
                 time.sleep(HISTORY_SETTLE_PAUSE_S)
                 again = fetch()
                 counts.append(len(again))
-                if len(again) == len(raw):
-                    break
-                raw = again
+                if len(again) != len(raw):
+                    raw = again
+                    grew = True
+                    stable = 0
+                    continue
+                stable += 1
+                if expected_balance is not None and not _ledger_matches(raw):
+                    # Balance still disagrees with local cache — give broker more time
+                    # (up to 3 stable reads or HISTORY_SETTLE_MAX_READS).
+                    if stable >= 3:
+                        break
+                    continue
+                # On real MT5 terminals after relaunch, if the very first read didn't
+                # grow yet (e.g. [851, 851]), wait one more tick before assuming settled
+                # so broker-side history sync has ~3s to arrive.
+                if has_account_info and not grew and stable < 2:
+                    continue
+                break
             self._settle_history = False
             log.info("mt5 history settle counts=%s", counts)
 
         mapped = []
         seen = set()
         for d in raw:
-            deal_type = int(getattr(d, "type", -1) or -1)
+            deal_type = _deal_type_int(getattr(d, "type", None))
             if not keep_history_deal(getattr(d, "entry", None), deal_type):
                 continue
             row = map_history_deal(d)

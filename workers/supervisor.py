@@ -5,6 +5,7 @@ import time
 
 from app.config import get_settings
 from workers.logging_setup import get_logger
+from workers.telegram_alert import send_telegram_alert
 
 log = get_logger("supervisor")
 
@@ -97,6 +98,17 @@ class _Watchdog:
                 proc.pid,
                 self.settings.worker_stall_seconds,
             )
+            send_telegram_alert(
+                self.settings,
+                key=f"supervisor:worker_stalled:{index}",
+                title=f"Worker {index} stalled — restarting",
+                details=(
+                    f"pid={proc.pid}\n"
+                    f"No heartbeat for >{self.settings.worker_stall_seconds}s"
+                ),
+                severity="warning",
+                redis_client=self._redis,
+            )
             try:
                 proc.kill()
                 proc.wait(timeout=10)
@@ -140,8 +152,16 @@ class _AutoSync:
                     summary.get("cleared_stages"),
                     summary.get("account_ids"),
                 )
-        except Exception:
+        except Exception as exc:
             log.exception("Auto-sync tick failed")
+            send_telegram_alert(
+                self.settings,
+                key="supervisor:autosync_error",
+                title="Auto-sync tick failed",
+                details=f"{type(exc).__name__}: {exc}",
+                severity="warning",
+                redis_client=self._redis,
+            )
 
     def close(self) -> None:
         if self._http is not None:
@@ -174,6 +194,14 @@ def main() -> None:
                         i,
                         proc.pid,
                         proc.returncode,
+                    )
+                    send_telegram_alert(
+                        settings,
+                        key=f"supervisor:worker_exit:{i}",
+                        title=f"Worker {i} exited unexpectedly (code={proc.returncode})",
+                        details=f"pid={proc.pid}\nSupervisor is restarting worker-{i} automatically.",
+                        severity="warning",
+                        redis_client=watchdog._redis,
                     )
                     workers[i] = _spawn_worker(i)
             watchdog.check(workers)

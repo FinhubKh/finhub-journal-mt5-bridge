@@ -37,11 +37,17 @@ def _load_map(map_path: str) -> dict:
 
     # PowerShell Set-Content -Encoding UTF8 writes a BOM; utf-8-sig strips it.
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    prefixes = {
-        str(k): str(v)
-        for k, v in (raw.get("prefixes") or {}).items()
-        if not str(k).startswith("_") and v
-    }
+    prefixes: dict[str, list[str]] = {}
+    for k, v in (raw.get("prefixes") or {}).items():
+        if str(k).startswith("_") or not v:
+            continue
+        if isinstance(v, list):
+            paths = [str(p).strip() for p in v if str(p).strip()]
+        else:
+            text = str(v).strip()
+            paths = [text] if text else []
+        if paths:
+            prefixes[str(k)] = paths
     slots = [str(p) for p in (raw.get("slots") or []) if str(p).strip()]
     data = {
         "default": str(raw.get("default") or ""),
@@ -50,6 +56,21 @@ def _load_map(map_path: str) -> dict:
     }
     _map_cache[map_path] = (mtime, data)
     return data
+
+
+def _resolve_prefix_paths(server: str, cfg: dict) -> list[str]:
+    """Return installed terminal path(s) for the longest matching broker prefix."""
+    server = (server or "").strip()
+    prefixes = cfg.get("prefixes") or {}
+    best_prefix = ""
+    best_paths: list[str] = []
+    for prefix, paths in prefixes.items():
+        if server.startswith(prefix) and len(prefix) > len(best_prefix):
+            installed = [p for p in paths if Path(p).is_file()]
+            if installed:
+                best_prefix = prefix
+                best_paths = installed
+    return best_paths
 
 
 def list_terminal_slots(*, default_path: str, map_path: str | None = None) -> list[str]:
@@ -74,19 +95,10 @@ def resolve_terminal_path(
     map_path: str | None = None,
 ) -> str:
     """Pick a terminal binary for this server via longest prefix match."""
-    server = (server or "").strip()
     cfg = _load_map(str(map_path or _default_map_path()))
-    prefixes = cfg.get("prefixes") or {}
-    best_prefix = ""
-    best_path = ""
-    for prefix, path in prefixes.items():
-        if server.startswith(prefix) and len(prefix) > len(best_prefix):
-            # Prefer an installed terminal; skip missing paths so we fall through.
-            if Path(path).is_file():
-                best_prefix = prefix
-                best_path = path
-    if best_path:
-        return best_path
+    prefix_paths = _resolve_prefix_paths(server, cfg)
+    if prefix_paths:
+        return prefix_paths[0]
     fallback = cfg.get("default") or default_path
     if fallback and Path(fallback).is_file():
         return fallback
@@ -138,21 +150,27 @@ def pick_terminal_path(
 ) -> str:
     """Prefer a free slot so concurrent syncs use different portable installs.
 
-    Order: free slot already logged into ``login`` → broker-mapped path if free →
-    first free slot not holding another account → first free pool slot →
-    broker/default path.
+    Servers that match a branded broker prefix (e.g. Exness-, Lirunex) stay strictly on
+    that broker's dedicated terminal(s) so concurrent jobs never fall back to a generic
+    MetaQuotes slot that lacks the broker's server list (causing false Authorization failed).
     """
-    preferred = resolve_terminal_path(
-        server,
-        default_path=default_path,
-        map_path=map_path,
-    )
-    slots = list_terminal_slots(default_path=default_path, map_path=map_path)
-    candidates: list[str] = []
-    for path in [preferred, *slots]:
-        text = str(path or "").strip()
-        if text and text not in candidates:
-            candidates.append(text)
+    cfg = _load_map(str(map_path or _default_map_path()))
+    prefix_paths = _resolve_prefix_paths(server, cfg)
+    if prefix_paths:
+        preferred = prefix_paths[0]
+        candidates = list(dict.fromkeys(prefix_paths))
+    else:
+        preferred = resolve_terminal_path(
+            server,
+            default_path=default_path,
+            map_path=map_path,
+        )
+        slots = list_terminal_slots(default_path=default_path, map_path=map_path)
+        candidates = []
+        for path in [preferred, *slots]:
+            text = str(path or "").strip()
+            if text and text not in candidates:
+                candidates.append(text)
     if not candidates:
         return preferred or default_path or ""
 

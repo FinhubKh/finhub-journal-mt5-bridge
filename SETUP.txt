@@ -73,14 +73,27 @@ Windows host worker (MT5)
   Start the worker pool (keep this process running):
     python -m workers.supervisor
 
-Production host: Windows PC "yourmom" (NOT GCP)
+Production host: GCP Windows GCE (plan B) — LIVE
+  Project:        project-ea5b541d-4e8a-4905-be8 (FinhubKH Journal Server)
+  VM name/zone:   finhubkh-mt5-bridge / asia-southeast1-a
+  Machine:        e2-standard-4, Windows Server 2022, 150GB SSD
+  External IP:    34.124.227.136
+  SSH:            ssh bunkh@34.124.227.136
+  Public URL:     https://bridge.finhubkh.com  (Cloudflare Tunnel → VM :8788)
+  Redis:          Memurai (native Windows; Docker Engine not used on this image)
+  API:            uvicorn on :8788 / :80 (boot-bridge.ps1)
+  Create VM:      ./scripts/gcp-create-windows-vm.sh
+  Bootstrap:      .\scripts\gcp-bootstrap-windows.ps1
+  Runner labels:  self-hosted,Windows,X64,gcp-bridge,bridge
+                  .\scripts\install-github-runner.ps1 -Token <tok> -RunnerName gcp-bridge
+
+Rollback host (tunnel disabled after cutover): Windows PC "yourmom"
   Tailscale name: yourmom
   Tailscale IP:   100.126.100.24
-  Private API:    http://100.126.100.24:8788  (token-authed; Mac ↔ yourmom over Tailscale)
-  Public URL:     https://bridge.finhubkh.com  (Cloudflare Tunnel → yourmom :8788/:80)
+  Private API:    http://100.126.100.24:8788
   Code path:      C:\finhubkh\finhubkh-mt5-bridge
 
-  On yourmom (elevated PowerShell), after copying this folder + .env:
+  On the Windows host (elevated PowerShell), after copying this folder + .env:
     Set-ExecutionPolicy Bypass -Scope Process -Force
     .\scripts\bootstrap-windows.ps1
     # Install MetaTrader 5 / portable slots, then:
@@ -90,7 +103,7 @@ Production host: Windows PC "yourmom" (NOT GCP)
 
   Health (from Mac with Tailscale up):
     curl http://100.126.100.24:8788/health
-  Health (on yourmom):
+  Health (on host):
     curl http://127.0.0.1:8788/health
   Journal: set MT5_BRIDGE_URL=https://bridge.finhubkh.com (Vercel + local .env)
            # private fallback: http://100.126.100.24:8788
@@ -99,15 +112,15 @@ CI/CD (GitHub Actions)
   Repo: FinhubKh/finhub-journal-mt5-bridge
   On push to main (and workflow_dispatch):
     1) pytest on Ubuntu
-    2) rsync/tar app code to yourmom over SSH (never overwrites .env / .venv)
+    2) stage/tar app code on the self-hosted Windows runner (never overwrites .env / .venv)
     3) pip refresh + restart API + workers.supervisor (MT5 terminal stays running)
-  Deploy job runs on a self-hosted Actions runner ON yourmom
-  (labels: self-hosted,Windows,yourmom,bridge). Install/repair:
-    .\scripts\install-github-runner.ps1 -Token <registration-token>
+  Deploy job runs on a self-hosted Actions runner on the bridge host
+  (labels: self-hosted,Windows,bridge). Install/repair on GCP:
+    .\scripts\install-github-runner.ps1 -Token <registration-token> -RunnerName gcp-bridge
   Runner path: C:\finhubkh\actions-runner
   Secrets still used by deploy: INVESTOR_CRED_ENCRYPTION_KEY (optional upsert)
   Manual deploy: Actions → “CI + Deploy” → Run workflow
-  Mac Tailscale SSH remains available for ops (ssh yourmom).
+  Mac Tailscale SSH remains available for ops on yourmom (ssh yourmom).
 
 New broker servers (one-time ops step per broker — NOT per user)
   MT5's automated initialize() only connects instantly to servers the terminal
@@ -122,7 +135,7 @@ New broker servers (one-time ops step per broker — NOT per user)
 
   Recommended pre-cache list (log into each once via MT5 GUI on the VPS):
     - ST Markets (STMarket-Live, STMarket-Demo) — Cambodia priority
-    - Lirunex (LirunexLimited-Live, LirunexLimited-Live-MT5, LirunexLimited-Demo)
+    - Lirunex (LirunexLimited-Live, LirunexLimited-Live-MT5, LirunexLimited-Live-MT5-2, LirunexLimited-Demo)
     - Exness (e.g. Exness-MT5Real, Exness-MT5Real36, Exness-MT5Trial — pick exact strings MT5 search shows)
     - XM (XMGlobal-MT5 / XM-MT5)
     - IC Markets (ICMarketsSC-MT5 / ICMarketsSC-Demo)

@@ -13,6 +13,7 @@ PROBE_SERVERS = [
     "Exness-MT5Real36",
     "Exness-MT5Real1",
     "LirunexLimited-Live-MT5",
+    "LirunexLimited-Live-MT5-2",
     "XMGlobal-MT5",
     "XMGlobal-MT5 2",
     "Pepperstone-MT5-Live01",

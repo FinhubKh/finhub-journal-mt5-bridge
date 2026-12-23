@@ -1,12 +1,14 @@
-# Install GitHub Actions self-hosted runner on yourmom (Windows).
+# Install GitHub Actions self-hosted runner on the Windows bridge host (GCE or yourmom).
 # Usage (Admin PowerShell):
 #   .\scripts\install-github-runner.ps1 -Token <registration-token>
+# GCP production host:
+#   .\scripts\install-github-runner.ps1 -Token <tok> -RunnerName gcp-bridge -Labels "self-hosted,Windows,X64,gcp-bridge,bridge"
 param(
   [Parameter(Mandatory = $true)][string]$Token,
   [string]$RepoUrl = "https://github.com/FinhubKh/finhub-journal-mt5-bridge",
   [string]$RunnerDir = "C:\finhubkh\actions-runner",
-  [string]$RunnerName = "yourmom",
-  [string]$Labels = "self-hosted,Windows,X64,yourmom,bridge"
+  [string]$RunnerName = "gcp-bridge",
+  [string]$Labels = "self-hosted,Windows,X64,gcp-bridge,bridge"
 )
 
 $ErrorActionPreference = "Stop"
