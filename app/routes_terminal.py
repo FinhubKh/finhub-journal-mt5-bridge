@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import json
 import logging
@@ -25,8 +26,9 @@ log = logging.getLogger("terminal_routes")
 
 router = APIRouter(prefix="/terminal", tags=["terminal"])
 
-_JWT_CACHE_TTL_S = 60.0
-_jwt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_JWT_CACHE_TTL_S = 30.0
+_JWT_CACHE_MAX = 256
+_jwt_cache: collections.OrderedDict[str, tuple[float, dict[str, Any]]] = collections.OrderedDict()
 
 
 def _allowed_origins(settings) -> list[str]:
@@ -81,7 +83,10 @@ async def _verify_supabase_user(request: Request, authorization: str | None) -> 
     now = time.monotonic()
     cached = _jwt_cache.get(key_hash)
     if cached and now - cached[0] < _JWT_CACHE_TTL_S:
+        _jwt_cache.move_to_end(key_hash)  # LRU: mark as recently used
         return dict(cached[1])
+    # Expired entry — remove it
+    _jwt_cache.pop(key_hash, None)
 
     settings = request.app.state.settings
     sb_url = str(getattr(settings, "supabase_url", "") or "").rstrip("/")
@@ -101,12 +106,10 @@ async def _verify_supabase_user(request: Request, authorization: str | None) -> 
         user = res.json()
         if not isinstance(user, dict) or not user.get("id"):
             return None
+        # Evict oldest entries if cache is full
+        while len(_jwt_cache) >= _JWT_CACHE_MAX:
+            _jwt_cache.popitem(last=False)
         _jwt_cache[key_hash] = (now, user)
-        # Keep cache bounded
-        if len(_jwt_cache) > 512:
-            expired = [k for k, (t, _) in _jwt_cache.items() if now - t >= _JWT_CACHE_TTL_S]
-            for k in expired:
-                _jwt_cache.pop(k, None)
         return user
     except Exception as exc:
         log.warning("Supabase JWT verification error: %s", exc)
