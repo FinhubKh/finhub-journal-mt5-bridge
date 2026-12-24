@@ -80,7 +80,24 @@ def normalized_equity_basis(account: dict[str, Any] | None) -> float | None:
     return raw / 100.0 if is_cent_currency(account.get("currency")) else raw
 
 
-def pip_size_for_spec(spec: dict[str, Any] | None) -> float:
+def _norm_symbol_upper(spec: dict[str, Any] | None, symbol: str | None = None) -> str:
+    raw = str(symbol or "").strip()
+    if not raw and isinstance(spec, dict):
+        raw = str(spec.get("broker_symbol") or spec.get("requested_symbol") or spec.get("symbol") or "").strip()
+    return "".join(ch for ch in raw.upper() if ch.isalnum())
+
+
+def pip_size_for_spec(spec: dict[str, Any] | None, symbol: str | None = None) -> float:
+    sym = _norm_symbol_upper(spec, symbol)
+    # Metals: Gold/Platinum/Palladium use $0.10 per pip regardless of 2-digit (0.01) or 3-digit (0.001) broker quote.
+    if sym.startswith(("XAU", "GOLD", "XPT", "XPD")):
+        return 0.1
+    if sym.startswith(("XAG", "SILVER")):
+        return 0.01
+    # Crypto & stock indices: 1.0 price unit per pip/point.
+    if sym.startswith(("BTC", "ETH", "US30", "US100", "NAS100", "USTEC", "US500", "SPX", "DE40", "GER40", "UK100", "JP225", "HK50")):
+        return 1.0
+
     if not isinstance(spec, dict):
         return 0.1
     point = _num(spec.get("point"))
@@ -166,6 +183,8 @@ def check_slippage_guard(
     copier_price: float | None,
     spec: dict[str, Any] | None = None,
     max_slippage_pips: float = 0.0,
+    side: str | None = None,
+    symbol: str | None = None,
 ) -> dict[str, Any]:
     limit = _num(max_slippage_pips, 0.0)
     if limit <= 0:
@@ -174,8 +193,17 @@ def check_slippage_guard(
     c_px = _num(copier_price)
     if m_px <= 0 or c_px <= 0:
         return {"ok": True, "pips": 0.0, "reason": ""}
-    pip = pip_size_for_spec(spec)
-    pips = _round_decimals(abs(c_px - m_px) / pip, 2) if pip > 0 else 0.0
+    pip = pip_size_for_spec(spec, symbol=symbol)
+    s = str(side or "").strip().lower()
+    if s == "buy":
+        # Adverse movement for BUY is a HIGHER ask price; lower ask is a better fill!
+        delta = c_px - m_px
+    elif s == "sell":
+        # Adverse movement for SELL is a LOWER bid price; higher bid is a better fill!
+        delta = m_px - c_px
+    else:
+        delta = abs(c_px - m_px)
+    pips = _round_decimals(delta / pip, 2) if pip > 0 else 0.0
     if pips > limit + 1e-9:
         return {"ok": False, "pips": pips, "reason": f"Price drift {pips} pips exceeds {limit} pip slippage cap."}
     return {"ok": True, "pips": pips, "reason": ""}
@@ -245,6 +273,7 @@ def build_copier_order_payload(
         "volume": volume,
         "sl": out_sl,
         "tp": out_tp,
+        "deviation": 50,
         "comment": "FD:CopyMT5",
     }
     if c_type != "market" and _num(price) > 0:
@@ -802,13 +831,14 @@ class CopyMirrorDaemon:
                 with self._lock:
                     self._unlock_backoff[acc_id] = (time.monotonic() + UNLOCK_BACKOFF_S, err_msg)
 
-    def _get_symbol_spec(self, sess: Any, symbol: str) -> dict[str, Any] | None:
+    def _get_symbol_spec(self, sess: Any, symbol: str, *, force_refresh: bool = False) -> dict[str, Any] | None:
         key = (sess.session_token, str(symbol or "").upper())
         now = time.monotonic()
-        with self._lock:
-            cached = self._spec_cache.get(key)
-            if cached and now - cached[0] < SPEC_CACHE_TTL_S:
-                return cached[1]
+        if not force_refresh:
+            with self._lock:
+                cached = self._spec_cache.get(key)
+                if cached and now - cached[0] < SPEC_CACHE_TTL_S:
+                    return cached[1]
         try:
             status, spec, _ = self.pool.forward(
                 sess.session_token,
@@ -822,6 +852,11 @@ class CopyMirrorDaemon:
                 return spec
         except Exception:
             pass
+        if force_refresh:
+            with self._lock:
+                cached = self._spec_cache.get(key)
+                if cached:
+                    return cached[1]
         return None
 
     def poll_once(self) -> None:
@@ -986,7 +1021,9 @@ class CopyMirrorDaemon:
                 return
 
             symbol = str(pos.get("symbol") or "").strip()
-            spec = self._get_symbol_spec(copier_sess, symbol)
+            max_slip = _num(route.get("max_slippage_pips"), 0.0)
+            needs_live_quote = max_slip > 0 or bool(route.get("invert_side"))
+            spec = self._get_symbol_spec(copier_sess, symbol, force_refresh=needs_live_quote)
             vol_res = compute_copy_volume(
                 master_volume=_num(pos.get("volume")),
                 rule=route,
@@ -995,6 +1032,7 @@ class CopyMirrorDaemon:
                 copier_spec=spec,
             )
             if vol_res["skipped"]:
+                log.warning("Copy open skipped (%s -> %s, %s): %s", master_id, copier_id, symbol, vol_res["reason"])
                 self._append_event(
                     uid,
                     {
@@ -1009,16 +1047,28 @@ class CopyMirrorDaemon:
                 )
                 return
 
-            # Slippage guard (when max_slippage_pips > 0 and live spec quotes are present)
+            # Slippage guard (uses fresh live copier bid/ask, directional adverse check only)
             c_side = ("sell" if pos.get("side") == "buy" else "buy") if route.get("invert_side") else pos.get("side")
             copier_px = (spec or {}).get("ask" if c_side == "buy" else "bid")
             slip = check_slippage_guard(
                 master_price=pos.get("price_open"),
                 copier_price=copier_px,
                 spec=spec,
-                max_slippage_pips=_num(route.get("max_slippage_pips"), 0.0),
+                max_slippage_pips=max_slip,
+                side=str(c_side or ""),
+                symbol=symbol,
             )
             if not slip["ok"]:
+                log.warning(
+                    "Copy open skipped by slippage guard (%s -> %s, %s %s, master=%s, copier=%s): %s",
+                    master_id,
+                    copier_id,
+                    symbol,
+                    c_side,
+                    pos.get("price_open"),
+                    copier_px,
+                    slip["reason"],
+                )
                 self._append_event(
                     uid,
                     {
@@ -1098,6 +1148,17 @@ class CopyMirrorDaemon:
                 stored = saved or link_row
                 with self._lock:
                     self._open_links.setdefault(key, []).append(stored)
+                log.info(
+                    "Copied external open #%s (%s %s %s lots) -> copier %s #%s (%s lots @ %s)",
+                    master_ticket,
+                    symbol,
+                    payload["side"],
+                    pos.get("volume"),
+                    copier_id,
+                    copier_ticket,
+                    stored["copier_volume"],
+                    res.get("filled_price"),
+                )
                 self._append_event(
                     uid,
                     {
@@ -1114,6 +1175,14 @@ class CopyMirrorDaemon:
                     },
                 )
             else:
+                log.warning(
+                    "Copy open failed #%s (%s %s) -> copier %s: %s",
+                    master_ticket,
+                    symbol,
+                    payload["side"],
+                    copier_id,
+                    res.get("error") or f"HTTP {status}",
+                )
                 self._append_event(
                     uid,
                     {

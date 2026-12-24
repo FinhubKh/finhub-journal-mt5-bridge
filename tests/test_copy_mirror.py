@@ -10,6 +10,7 @@ from trading.copy_mirror import (
     build_copier_order_payload,
     check_slippage_guard,
     compute_copy_volume,
+    pip_size_for_spec,
 )
 from trading.trade_pool_server import TradePoolManager, create_pool_app
 
@@ -80,6 +81,7 @@ class FakeBrokerCluster:
             "positions": [],
             "orders": [],
             "actions": [],
+            "specs": {},
         }
 
     def spawn_worker(self, *, login: int, server: str, **_kw):
@@ -107,6 +109,9 @@ class FakeBrokerCluster:
             }
         if method == "GET" and path == "/symbol-spec":
             sym = str((params or {}).get("symbol") or "XAUUSD")
+            override = acc.get("specs", {}).get(sym)
+            if override is not None:
+                return 200, dict(override)
             return 200, {
                 "requested_symbol": sym.upper(),
                 "broker_symbol": sym,
@@ -659,3 +664,157 @@ def test_daemon_mixed_desk_and_vps_copiers_deduplicates_per_copier():
     assert len(cluster.accounts[201]["positions"]) == 0
     assert len(cluster.accounts[202]["positions"]) == 0
     assert len(cluster.accounts[203]["positions"]) == 0
+
+
+def test_gold_3digit_pip_size_and_directional_slippage_guard():
+    # Exness XAUUSDm has 3 decimal digits (point=0.001) — 1 Gold pip is STILL $0.10, NOT $0.01!
+    xau_3d = {"broker_symbol": "XAUUSDm", "digits": 3, "point": 0.001}
+    assert pip_size_for_spec(xau_3d) == 0.1
+    assert pip_size_for_spec({"digits": 3, "point": 0.001}, symbol="XAUUSDm") == 0.1
+    assert pip_size_for_spec({"broker_symbol": "XAUUSD", "digits": 2, "point": 0.01}) == 0.1
+    # Standard 3-digit JPY FX still uses 0.01 pip size
+    assert pip_size_for_spec({"broker_symbol": "USDJPYm", "digits": 3, "point": 0.001}) == 0.01
+    # 5-digit FX still uses 0.0001
+    assert pip_size_for_spec({"broker_symbol": "EURUSDm", "digits": 5, "point": 0.00001}) == 0.0001
+    # Indices / BTC use 1.0
+    assert pip_size_for_spec({"broker_symbol": "BTCUSDm", "digits": 2, "point": 0.01}) == 1.0
+
+    # Real-world reproduction: SELL XAUUSDm at 4485.000 while copier bid is 4484.853 ($0.147 = 1.47 pips, NOT 14.7!)
+    ok_res = check_slippage_guard(
+        master_price=4485.000,
+        copier_price=4484.853,
+        spec=xau_3d,
+        max_slippage_pips=5.0,
+        side="sell",
+        symbol="XAUUSDm",
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["pips"] == 1.47
+
+    # Favorable fill (SELL higher at 4486.000) is NEVER blocked!
+    fav_res = check_slippage_guard(
+        master_price=4485.000,
+        copier_price=4486.000,
+        spec=xau_3d,
+        max_slippage_pips=5.0,
+        side="sell",
+        symbol="XAUUSDm",
+    )
+    assert fav_res["ok"] is True
+    assert fav_res["pips"] == -10.0
+
+    # Genuine adverse spike of $0.80 (8.0 Gold pips > 5.0 cap) IS blocked
+    bad_res = check_slippage_guard(
+        master_price=4485.000,
+        copier_price=4484.200,
+        spec=xau_3d,
+        max_slippage_pips=5.0,
+        side="sell",
+        symbol="XAUUSDm",
+    )
+    assert bad_res["ok"] is False
+    assert bad_res["pips"] == 8.0
+
+
+def test_cross_suffix_broker_symbol_resolution():
+    from trading.session_worker import TradeWorkerEngine
+
+    assert TradeWorkerEngine._canonical_base_symbol("XAUUSDm") == "XAUUSD"
+    assert TradeWorkerEngine._canonical_base_symbol("XAUUSD.raw") == "XAUUSD"
+    assert TradeWorkerEngine._canonical_base_symbol("XAUUSD.cent") == "XAUUSD"
+    assert TradeWorkerEngine._canonical_base_symbol("EURUSDc") == "EURUSD"
+
+    class _FakeMt5:
+        def __init__(self, available: set[str]):
+            self.available = available
+            self.selected: list[str] = []
+
+        def symbol_info(self, name: str):
+            return {"name": name} if name in self.available else None
+
+        def symbol_select(self, name: str, enable: bool):
+            self.selected.append(name)
+            return True
+
+        def symbols_get(self):
+            return []
+
+    eng = TradeWorkerEngine(login=1, password="pw", server="BrokerB", terminal_path="")
+    # Master trades Exness XAUUSDm, Copier broker only has XAUUSD
+    sym, _ = eng._resolve_broker_symbol(_FakeMt5({"XAUUSD"}), "XAUUSDm")
+    assert sym == "XAUUSD"
+
+    eng2 = TradeWorkerEngine(login=1, password="pw", server="BrokerC", terminal_path="")
+    # Master trades XAUUSDm, Copier broker only has XAUUSDc
+    sym2, _ = eng2._resolve_broker_symbol(_FakeMt5({"XAUUSDc"}), "XAUUSDm")
+    assert sym2 == "XAUUSDc"
+
+
+def test_daemon_refreshes_stale_spec_quote_before_slippage_guard():
+    """Verify CopyMirrorDaemon fetches a live copier quote before evaluating max_slippage_pips
+    instead of using a 90s-stale cached spec bid/ask."""
+    cluster = FakeBrokerCluster()
+    cluster.register(100)
+    cluster.register(201)
+    # Use 3-digit XAUUSDm like Exness
+    cluster.accounts[201]["specs"]["XAUUSDm"] = {
+        "requested_symbol": "XAUUSDm",
+        "broker_symbol": "XAUUSDm",
+        "digits": 3,
+        "point": 0.001,
+        "volume_min": 0.01,
+        "volume_max": 100.0,
+        "volume_step": 0.01,
+        "bid": 4480.000,
+        "ask": 4480.200,
+    }
+    store = InMemoryCopyStore(
+        routes=[
+            {
+                "id": "r1",
+                "user_id": "u1",
+                "master_account_id": "m1",
+                "copier_account_id": "c1",
+                "enabled": True,
+                "lot_mode": "multiplier",
+                "multiplier": 1.0,
+                "fixed_lot": 0.01,
+                "max_lot": 5.0,
+                "copy_sl_tp": True,
+                "invert_side": False,
+                "max_slippage_pips": 5.0,
+                "skip_below_min": False,
+            }
+        ],
+        accounts={
+            "m1": {"id": "m1", "user_id": "u1", "label": "M", "login": "100", "server": "Exness", "has_saved_credentials": True},
+            "c1": {"id": "c1", "user_id": "u1", "label": "C", "login": "201", "server": "Exness", "has_saved_credentials": True},
+        },
+        credentials={"m1": "pw", "c1": "pw"},
+    )
+    pool = TradePoolManager(
+        slot_paths=["slot1", "slot2"],
+        spawn_worker_fn=cluster.spawn_worker,
+        forward_fn=cluster.forward,
+    )
+    daemon = CopyMirrorDaemon(pool, store)
+    daemon.sync_routes_and_sessions()
+    daemon.poll_once()  # arm
+
+    # Prime stale cached spec at 4480.000
+    c_sess = pool.get_session_by_owner("u1", "ta:c1", touch=False)
+    assert c_sess is not None
+    daemon._get_symbol_spec(c_sess, "XAUUSDm")
+
+    # 40 seconds later, market moved to 4488.000 and trader sells XAUUSDm on MT5 phone
+    cluster.accounts[201]["specs"]["XAUUSDm"]["bid"] = 4487.900
+    cluster.accounts[201]["specs"]["XAUUSDm"]["ask"] = 4488.100
+    cluster.accounts[100]["positions"].append(
+        {"ticket": 9001, "symbol": "XAUUSDm", "side": "sell", "volume": 0.05, "price_open": 4488.000, "sl": 0.0, "tp": 0.0}
+    )
+
+    daemon.poll_once()
+    # Must have refreshed live quote (1.0 Gold pip drift <= 5.0 cap) and copied!
+    assert len(cluster.accounts[201]["positions"]) == 1
+    assert cluster.accounts[201]["positions"][0]["side"] == "sell"
+    assert cluster.accounts[201]["positions"][0]["volume"] == 0.05

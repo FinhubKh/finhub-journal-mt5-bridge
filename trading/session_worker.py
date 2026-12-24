@@ -608,6 +608,20 @@ class TradeWorkerEngine:
             "trade_allowed": bool(_attr(acc, "trade_allowed", False)),
         }
 
+    @staticmethod
+    def _canonical_base_symbol(symbol: str) -> str:
+        """Strip common broker suffixes (e.g. XAUUSDm, XAUUSD.raw, EURUSDc, XAUUSD.cent) to a base symbol."""
+        raw = str(symbol or "").strip()
+        if not raw:
+            return ""
+        # Strip dotted/delimited suffixes first (.raw, .r, .m, .c, .pro, .cent, .i, _i, #, +)
+        base = re.sub(r"(?i)(?:\.(?:raw|r|m|c|pro|cent|micro|std|ecn|i)|_i|[#+]+)$", "", raw)
+        # Strip trailing single/word broker suffix when base looks like 6-char FX/metal + suffix (e.g. XAUUSDm, EURUSDc, XAUUSDpro)
+        m = re.match(r"^([A-Za-z]{6})(?:m|c|r|z|p|s|i|e|pro|raw|ecn|std|micro|cent)$", base, re.IGNORECASE)
+        if m:
+            return m.group(1).upper()
+        return base.upper()
+
     def _resolve_broker_symbol(self, mt5: Any, requested: str) -> tuple[str, Any]:
         clean = str(requested or "").strip()
         if not clean:
@@ -627,32 +641,59 @@ class TradeWorkerEngine:
             self._symbol_cache[key] = clean
             return clean, info
 
-        # 2) Try known alias list
-        candidates = list(SYMBOL_ALIASES.get(key, ())) + [
-            f"{clean}m",
-            f"{clean}c",
-            f"{clean}.r",
-            f"{clean}.raw",
-            f"{clean}pro",
-            f"{clean}#",
-            f"{clean}+",
-        ]
+        # 2) Try canonical base symbol + known alias list + common broker suffix variants
+        canonical = self._canonical_base_symbol(clean)
+        bases: list[str] = []
+        for b in (clean, canonical):
+            if b and b not in bases:
+                bases.append(b)
+
+        candidates: list[str] = []
+        for b in bases:
+            candidates.append(b)
+            candidates.extend(SYMBOL_ALIASES.get(b.upper(), ()))
+            candidates.extend(
+                [
+                    f"{b}m",
+                    f"{b}c",
+                    f"{b}.r",
+                    f"{b}.raw",
+                    f"{b}.cent",
+                    f"{b}.m",
+                    f"{b}.c",
+                    f"{b}pro",
+                    f"{b}.pro",
+                    f"{b}#",
+                    f"{b}+",
+                ]
+            )
+        seen_cands: set[str] = set()
         for cand in candidates:
+            if not cand or cand in seen_cands:
+                continue
+            seen_cands.add(cand)
             info = mt5.symbol_info(cand)
             if info is not None:
                 mt5.symbol_select(cand, True)
                 self._symbol_cache[key] = cand
                 return cand, info
 
-        # 3) Fallback prefix scan on broker symbol list
+        # 3) Fallback prefix scan on broker symbol list (using both raw key and canonical base)
         all_syms = mt5.symbols_get() if hasattr(mt5, "symbols_get") else None
         if all_syms:
+            norm_keys = [
+                k for k in ("".join(ch for ch in canonical if ch.isalnum()), "".join(ch for ch in key if ch.isalnum()))
+                if k
+            ]
             best = None
-            for s in all_syms:
-                sname = str(_attr(s, "name", "") or "")
-                norm = "".join(ch for ch in sname.upper() if ch.isalnum())
-                if norm == key or (len(key) >= 5 and norm.startswith(key)):
-                    best = sname
+            for target_key in norm_keys:
+                for s in all_syms:
+                    sname = str(_attr(s, "name", "") or "")
+                    norm = "".join(ch for ch in sname.upper() if ch.isalnum())
+                    if norm == target_key or (len(target_key) >= 5 and norm.startswith(target_key)):
+                        best = sname
+                        break
+                if best:
                     break
             if best:
                 mt5.symbol_select(best, True)
