@@ -198,6 +198,11 @@ class TradePoolManager:
 
         self._stop_reaper = threading.Event()
         self._reaper_thread: threading.Thread | None = None
+        # Persistent keep-alive localhost HTTP pool (avoids ~200ms Windows TCP setup/teardown per call)
+        self._http_client = httpx.Client(
+            limits=httpx.Limits(max_connections=128, max_keepalive_connections=64),
+            timeout=20.0,
+        )
 
     def attach_copy_daemon(self, daemon: Any) -> None:
         self._copy_daemon = daemon
@@ -222,6 +227,10 @@ class TradePoolManager:
             tokens = list(self._sessions.keys())
         for tok in tokens:
             self.lock_session(tok)
+        try:
+            self._http_client.close()
+        except Exception:
+            pass
 
     def _reaper_loop(self) -> None:
         while not self._stop_reaper.wait(30.0):
@@ -416,8 +425,7 @@ class TradePoolManager:
     ) -> tuple[int, dict[str, Any]]:
         url = f"http://127.0.0.1:{sess.port}{path}"
         headers = {"X-Worker-Token": sess.worker_secret}
-        with httpx.Client(timeout=timeout) as client:
-            res = client.request(method, url, params=params, json=json_body, headers=headers)
+        res = self._http_client.request(method, url, params=params, json=json_body, headers=headers, timeout=timeout)
         try:
             body = res.json()
         except Exception:
@@ -840,6 +848,9 @@ def _load_dotenv(env_path: Path) -> dict[str, str]:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # Quiet per-request httpx/httpcore INFO logs so 50ms localhost polling never floods disk I/O
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     repo_root = Path(__file__).resolve().parent.parent
     env = _load_dotenv(repo_root / ".env")
 
@@ -881,17 +892,18 @@ def main() -> None:
     if copy_enabled and sb_url and sb_key:
         from trading.copy_mirror import CopyMirrorDaemon, SupabaseCopyStore
 
-        poll_ms = int(_get("COPY_MIRROR_POLL_MS", "250") or "250")
-        refresh_s = float(_get("COPY_MIRROR_REFRESH_SECONDS", "5") or "5")
+        poll_ms = int(_get("COPY_MIRROR_POLL_MS", "50") or "50")
+        refresh_s = float(_get("COPY_MIRROR_REFRESH_SECONDS", "10") or "10")
         store = SupabaseCopyStore(supabase_url=sb_url, service_role_key=sb_key, encryption_key=enc_key)
         copy_daemon = CopyMirrorDaemon(
             manager,
             store,
-            poll_interval_s=max(0.1, poll_ms / 1000.0),
+            poll_interval_s=max(0.03, poll_ms / 1000.0),
             route_refresh_s=refresh_s,
+            inline_slippage_guard=True,
         )
         atexit.register(copy_daemon.stop)
-        log.info("CopyMirrorDaemon configured (poll=%dms, refresh=%.1fs)", poll_ms, refresh_s)
+        log.info("CopyMirrorDaemon configured (poll=%dms, refresh=%.1fs, inline_slippage=True)", poll_ms, refresh_s)
     else:
         log.warning("CopyMirrorDaemon disabled (missing SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY or COPY_MIRROR_ENABLED=false)")
 

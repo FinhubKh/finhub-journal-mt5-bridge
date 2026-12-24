@@ -346,6 +346,7 @@ class TradeWorkerEngine:
         self._symbol_cache: dict[str, str] = {}
         self._idempotency: dict[str, tuple[float, dict[str, Any]]] = {}
         self._account_summary: dict[str, Any] = {}
+        self._account_summary_ts: float = 0.0
         self.connected = False
 
     def start(self, wait_timeout: float = 55.0) -> dict[str, Any]:
@@ -531,6 +532,7 @@ class TradeWorkerEngine:
                 return
 
             self._account_summary = self._serialize_account(acc)
+            self._account_summary_ts = time.monotonic()
             self.connected = True
             self._ready.set()
 
@@ -575,7 +577,7 @@ class TradeWorkerEngine:
 
     def _dispatch(self, mt5: Any, op: str, payload: dict[str, Any]) -> dict[str, Any]:
         if op == "snapshot":
-            return self._op_snapshot(mt5, payload.get("symbol"))
+            return self._op_snapshot(mt5, payload.get("symbol"), fast=bool(payload.get("fast")))
         if op == "symbol_spec":
             return self._op_symbol_spec(mt5, str(payload.get("symbol") or ""))
         if op == "place_order":
@@ -736,11 +738,17 @@ class TradeWorkerEngine:
         tick = mt5.symbol_info_tick(broker_sym)
         return self._serialize_spec(mt5, symbol, broker_sym, info, tick)
 
-    def _op_snapshot(self, mt5: Any, symbol: str | None) -> dict[str, Any]:
-        acc = mt5.account_info()
-        if acc is None:
-            raise RuntimeError("Lost connection to MT5 account")
-        account = self._serialize_account(acc)
+    def _op_snapshot(self, mt5: Any, symbol: str | None, *, fast: bool = False) -> dict[str, Any]:
+        now_m = time.monotonic()
+        if fast and self._account_summary and (now_m - self._account_summary_ts) < 5.0:
+            account = dict(self._account_summary)
+        else:
+            acc = mt5.account_info()
+            if acc is None:
+                raise RuntimeError("Lost connection to MT5 account")
+            account = self._serialize_account(acc)
+            self._account_summary = dict(account)
+            self._account_summary_ts = now_m
 
         raw_positions = mt5.positions_get() or []
         positions = []
@@ -853,6 +861,45 @@ class TradeWorkerEngine:
             action = int(getattr(mt5, "TRADE_ACTION_DEAL", 1))
             mt5_type = int(getattr(mt5, "ORDER_TYPE_BUY", 0)) if side == "buy" else int(getattr(mt5, "ORDER_TYPE_SELL", 1))
             price = round(ask if side == "buy" else bid, digits)
+
+            # Optional inline slippage guard (avoids an extra /symbol-spec round-trip before /orders)
+            sg = payload.get("slippage_guard")
+            if isinstance(sg, dict):
+                max_pips = float(sg.get("max_pips") or 0.0)
+                m_px = float(sg.get("master_price") or 0.0)
+                if max_pips > 0 and m_px > 0:
+                    from trading.copy_mirror import check_slippage_guard
+
+                    spec_lite = {
+                        "broker_symbol": broker_sym,
+                        "digits": digits,
+                        "point": float(_attr(info, "point", 0.01) or 0.01),
+                    }
+                    slip = check_slippage_guard(
+                        master_price=m_px,
+                        copier_price=price,
+                        spec=spec_lite,
+                        max_slippage_pips=max_pips,
+                        side=side,
+                        symbol=broker_sym,
+                    )
+                    if not slip["ok"]:
+                        out = {
+                            "ok": False,
+                            "skipped": True,
+                            "status": "skipped",
+                            "broker_symbol": broker_sym,
+                            "volume": vol,
+                            "requested_price": price,
+                            "filled_price": None,
+                            "sl": sl or None,
+                            "tp": tp or None,
+                            "mt5_ticket": None,
+                            "mt5_retcode": None,
+                            "error": slip["reason"],
+                        }
+                        self._idempotency[cid] = (time.monotonic(), out)
+                        return out
         else:
             action = int(getattr(mt5, "TRADE_ACTION_PENDING", 5))
             type_map = {
@@ -1076,10 +1123,14 @@ def create_worker_app(engine: TradeWorkerEngine, worker_secret: str) -> FastAPI:
         }
 
     @app.get("/snapshot")
-    def snapshot(symbol: str | None = Query(default=None), x_worker_token: str | None = Header(default=None)):
+    def snapshot(
+        symbol: str | None = Query(default=None),
+        fast: bool = Query(default=False),
+        x_worker_token: str | None = Header(default=None),
+    ):
         _auth(x_worker_token)
         try:
-            return engine.call("snapshot", {"symbol": symbol})
+            return engine.call("snapshot", {"symbol": symbol, "fast": fast})
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
 

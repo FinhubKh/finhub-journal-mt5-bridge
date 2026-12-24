@@ -888,3 +888,143 @@ def test_inflight_mt5_market_order_in_orders_get_still_copies_on_fill():
     assert len(cluster.accounts[201]["positions"]) == 1
     assert cluster.accounts[201]["positions"][0]["side"] == "buy"
     assert cluster.accounts[201]["positions"][0]["volume"] == 0.05
+
+
+def test_inline_slippage_guard_in_session_worker_skips_extra_spec_roundtrip():
+    """Verify inline slippage_guard inside session_worker._op_place_order blocks adverse spikes
+    and allows normal fills in 1 single HTTP hop without a prior /symbol-spec call."""
+    from types import SimpleNamespace
+    from trading.session_worker import TradeWorkerEngine
+
+    class _FakeMt5:
+        TRADE_ACTION_DEAL = 1
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+        ORDER_TIME_GTC = 0
+        ORDER_FILLING_IOC = 1
+
+        def __init__(self, bid: float, ask: float):
+            self.bid = bid
+            self.ask = ask
+            self.sent = []
+
+        def symbol_info(self, name: str):
+            return SimpleNamespace(
+                name=name,
+                digits=3,
+                point=0.001,
+                volume_min=0.01,
+                volume_max=100.0,
+                volume_step=0.01,
+                filling_mode=2,
+            )
+
+        def symbol_select(self, name: str, enable: bool):
+            return True
+
+        def symbol_info_tick(self, name: str):
+            return SimpleNamespace(bid=self.bid, ask=self.ask)
+
+        def order_send(self, req: dict[str, Any]):
+            self.sent.append(req)
+            return SimpleNamespace(retcode=10009, order=77701, deal=77701, price=req["price"], comment="ok")
+
+    eng = TradeWorkerEngine(login=1, password="pw", server="Exness", terminal_path="")
+
+    # Adverse spike of $0.80 (8.0 Gold pips > 5.0 cap) -> skipped BEFORE order_send!
+    mt5_bad = _FakeMt5(bid=4484.200, ask=4484.400)
+    res_bad = eng._op_place_order(
+        mt5_bad,
+        {
+            "client_order_id": "sg-1",
+            "symbol": "XAUUSDm",
+            "side": "sell",
+            "order_type": "market",
+            "volume": 0.1,
+            "slippage_guard": {"master_price": 4485.000, "max_pips": 5.0},
+        },
+    )
+    assert res_bad["ok"] is False
+    assert res_bad["skipped"] is True
+    assert len(mt5_bad.sent) == 0
+
+    # Normal $0.15 drift (1.5 Gold pips <= 5.0 cap) -> fills in 1 hop!
+    mt5_ok = _FakeMt5(bid=4484.850, ask=4485.050)
+    res_ok = eng._op_place_order(
+        mt5_ok,
+        {
+            "client_order_id": "sg-2",
+            "symbol": "XAUUSDm",
+            "side": "sell",
+            "order_type": "market",
+            "volume": 0.1,
+            "slippage_guard": {"master_price": 4485.000, "max_pips": 5.0},
+        },
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["mt5_ticket"] == 77701
+    assert len(mt5_ok.sent) == 1
+
+
+def test_parallel_multi_position_close_and_zero_spec_hops_in_inline_mode():
+    """Verify inline_slippage_guard=True sends POST /orders directly with 0 /symbol-spec calls,
+    and closing 3 positions at once closes all 3 cleanly."""
+    cluster = FakeBrokerCluster()
+    cluster.register(100)
+    cluster.register(201)
+    spec_calls = 0
+    orig_forward = cluster.forward
+
+    def _counting_forward(sess, method, path, *, params=None, json_body=None):
+        nonlocal spec_calls
+        if path == "/symbol-spec":
+            spec_calls += 1
+        return orig_forward(sess, method, path, params=params, json_body=json_body)
+
+    store = InMemoryCopyStore(
+        routes=[
+            {
+                "id": "r1",
+                "user_id": "u1",
+                "master_account_id": "m1",
+                "copier_account_id": "c1",
+                "enabled": True,
+                "lot_mode": "multiplier",
+                "multiplier": 1.0,
+                "fixed_lot": 0.01,
+                "max_lot": 5.0,
+                "copy_sl_tp": True,
+                "invert_side": False,
+                "max_slippage_pips": 5.0,
+                "skip_below_min": False,
+            }
+        ],
+        accounts={
+            "m1": {"id": "m1", "user_id": "u1", "label": "M", "login": "100", "server": "Exness", "has_saved_credentials": True},
+            "c1": {"id": "c1", "user_id": "u1", "label": "C", "login": "201", "server": "Exness", "has_saved_credentials": True},
+        },
+        credentials={"m1": "pw", "c1": "pw"},
+    )
+    pool = TradePoolManager(
+        slot_paths=["slot1", "slot2"],
+        spawn_worker_fn=cluster.spawn_worker,
+        forward_fn=_counting_forward,
+    )
+    daemon = CopyMirrorDaemon(pool, store, inline_slippage_guard=True)
+    daemon.sync_routes_and_sessions()
+    daemon.poll_once()
+
+    # Open 3 positions on Master in 1 tick -> ZERO /symbol-spec hops!
+    for tkt in (3001, 3002, 3003):
+        cluster.accounts[100]["positions"].append(
+            {"ticket": tkt, "symbol": "BTCUSDm", "side": "sell", "volume": 0.1, "price_open": 48128.0, "sl": 0.0, "tp": 0.0}
+        )
+    daemon.poll_once()
+    assert spec_calls == 0
+    assert len(cluster.accounts[201]["positions"]) == 3
+
+    # Close all 3 at once -> all 3 closed cleanly
+    cluster.accounts[100]["positions"].clear()
+    daemon.poll_once()
+    assert len(cluster.accounts[201]["positions"]) == 0
+    assert all(l["status"] == "closed" for l in store.open_links)

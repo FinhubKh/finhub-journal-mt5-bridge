@@ -22,8 +22,10 @@ import collections
 import concurrent.futures
 import logging
 import math
+import queue
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -39,8 +41,8 @@ HANDLED_OPEN_TTL_S = 180.0
 HANDLED_MUTATION_TTL_S = 12.0
 UNLOCK_BACKOFF_S = 60.0
 MAX_EVENTS_PER_USER = 40
-DEFAULT_POLL_INTERVAL_S = 0.25
-DEFAULT_ROUTE_REFRESH_S = 5.0
+DEFAULT_POLL_INTERVAL_S = 0.05
+DEFAULT_ROUTE_REFRESH_S = 10.0
 
 
 # ── Pure Copy Math (100% parity with src/lib/copyTrading/copier.js) ──────────────────────────
@@ -385,12 +387,22 @@ class CopyStoreProtocol(Protocol):
 
 
 class SupabaseCopyStore:
-    """Service-role Supabase REST client used strictly by the local VPS CopyMirrorDaemon."""
+    """Service-role Supabase REST client with persistent keep-alive TLS pooling."""
 
     def __init__(self, *, supabase_url: str, service_role_key: str, encryption_key: str) -> None:
         self.sb_url = str(supabase_url or "").rstrip("/")
         self.sb_key = str(service_role_key or "").strip()
         self.enc_key = str(encryption_key or "").strip()
+        self._client = httpx.Client(
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            timeout=10.0,
+        )
+
+    def close(self) -> None:
+        try:
+            self._client.close()
+        except Exception:
+            pass
 
     @property
     def configured(self) -> bool:
@@ -409,78 +421,78 @@ class SupabaseCopyStore:
         if not self.configured:
             return {"routes": [], "accounts": {}, "credentials": {}, "open_links": []}
 
-        with httpx.Client(timeout=10.0) as client:
-            r_res = client.get(
-                f"{self.sb_url}/rest/v1/copy_routes",
+        client = self._client
+        r_res = client.get(
+            f"{self.sb_url}/rest/v1/copy_routes",
+            params={
+                "select": "id,user_id,master_account_id,copier_account_id,enabled,lot_mode,multiplier,fixed_lot,max_lot,copy_sl_tp,invert_side,max_slippage_pips,skip_below_min",
+                "enabled": "eq.true",
+                "order": "created_at.asc",
+            },
+            headers=self._headers(),
+        )
+        routes = r_res.json() if r_res.status_code == 200 else []
+        if not isinstance(routes, list):
+            routes = []
+
+        acc_ids: set[str] = set()
+        for r in routes:
+            if r.get("master_account_id"):
+                acc_ids.add(str(r["master_account_id"]))
+            if r.get("copier_account_id"):
+                acc_ids.add(str(r["copier_account_id"]))
+
+        accounts: dict[str, dict[str, Any]] = {}
+        credentials: dict[str, str] = {}
+        open_links: list[dict[str, Any]] = []
+
+        if acc_ids:
+            in_clause = f"in.({','.join(sorted(acc_ids))})"
+            a_res = client.get(
+                f"{self.sb_url}/rest/v1/terminal_accounts",
                 params={
-                    "select": "id,user_id,master_account_id,copier_account_id,enabled,lot_mode,multiplier,fixed_lot,max_lot,copy_sl_tp,invert_side,max_slippage_pips,skip_below_min",
-                    "enabled": "eq.true",
+                    "select": "id,user_id,label,broker,server,login,account_type,has_saved_credentials",
+                    "id": in_clause,
+                },
+                headers=self._headers(),
+            )
+            if a_res.status_code == 200 and isinstance(a_res.json(), list):
+                for a in a_res.json():
+                    accounts[str(a["id"])] = a
+
+            if self.enc_key:
+                from workers.crypto_helper import decrypt_secret
+
+                c_res = client.get(
+                    f"{self.sb_url}/rest/v1/terminal_account_credentials",
+                    params={
+                        "select": "terminal_account_id,password_enc",
+                        "terminal_account_id": in_clause,
+                    },
+                    headers=self._headers(),
+                )
+                if c_res.status_code == 200 and isinstance(c_res.json(), list):
+                    for row in c_res.json():
+                        tid = str(row.get("terminal_account_id") or "")
+                        enc = str(row.get("password_enc") or "")
+                        if tid and enc:
+                            try:
+                                credentials[tid] = decrypt_secret(enc, self.enc_key)
+                            except Exception as exc:
+                                log.warning("Could not decrypt saved credential for %s: %s", tid, exc)
+
+            l_res = client.get(
+                f"{self.sb_url}/rest/v1/copy_links",
+                params={
+                    "select": "id,user_id,route_id,master_account_id,copier_account_id,master_ticket,copier_ticket,symbol,side,order_type,master_volume,copier_volume,status,created_at",
+                    "status": "eq.open",
+                    "master_account_id": in_clause,
                     "order": "created_at.asc",
                 },
                 headers=self._headers(),
             )
-            routes = r_res.json() if r_res.status_code == 200 else []
-            if not isinstance(routes, list):
-                routes = []
-
-            acc_ids: set[str] = set()
-            for r in routes:
-                if r.get("master_account_id"):
-                    acc_ids.add(str(r["master_account_id"]))
-                if r.get("copier_account_id"):
-                    acc_ids.add(str(r["copier_account_id"]))
-
-            accounts: dict[str, dict[str, Any]] = {}
-            credentials: dict[str, str] = {}
-            open_links: list[dict[str, Any]] = []
-
-            if acc_ids:
-                in_clause = f"in.({','.join(sorted(acc_ids))})"
-                a_res = client.get(
-                    f"{self.sb_url}/rest/v1/terminal_accounts",
-                    params={
-                        "select": "id,user_id,label,broker,server,login,account_type,has_saved_credentials",
-                        "id": in_clause,
-                    },
-                    headers=self._headers(),
-                )
-                if a_res.status_code == 200 and isinstance(a_res.json(), list):
-                    for a in a_res.json():
-                        accounts[str(a["id"])] = a
-
-                if self.enc_key:
-                    from workers.crypto_helper import decrypt_secret
-
-                    c_res = client.get(
-                        f"{self.sb_url}/rest/v1/terminal_account_credentials",
-                        params={
-                            "select": "terminal_account_id,password_enc",
-                            "terminal_account_id": in_clause,
-                        },
-                        headers=self._headers(),
-                    )
-                    if c_res.status_code == 200 and isinstance(c_res.json(), list):
-                        for row in c_res.json():
-                            tid = str(row.get("terminal_account_id") or "")
-                            enc = str(row.get("password_enc") or "")
-                            if tid and enc:
-                                try:
-                                    credentials[tid] = decrypt_secret(enc, self.enc_key)
-                                except Exception as exc:
-                                    log.warning("Could not decrypt saved credential for %s: %s", tid, exc)
-
-                l_res = client.get(
-                    f"{self.sb_url}/rest/v1/copy_links",
-                    params={
-                        "select": "id,user_id,route_id,master_account_id,copier_account_id,master_ticket,copier_ticket,symbol,side,order_type,master_volume,copier_volume,status,created_at",
-                        "status": "eq.open",
-                        "master_account_id": in_clause,
-                        "order": "created_at.asc",
-                    },
-                    headers=self._headers(),
-                )
-                if l_res.status_code == 200 and isinstance(l_res.json(), list):
-                    open_links = l_res.json()
+            if l_res.status_code == 200 and isinstance(l_res.json(), list):
+                open_links = l_res.json()
 
         return {
             "routes": routes,
@@ -493,16 +505,16 @@ class SupabaseCopyStore:
         if not self.configured:
             return None
         try:
-            with httpx.Client(timeout=8.0) as client:
-                res = client.post(
-                    f"{self.sb_url}/rest/v1/copy_links",
-                    headers=self._headers({"Content-Type": "application/json", "Prefer": "return=representation"}),
-                    json=[row],
-                )
-                if res.status_code in (200, 201):
-                    data = res.json()
-                    if isinstance(data, list) and data:
-                        return data[0]
+            res = self._client.post(
+                f"{self.sb_url}/rest/v1/copy_links",
+                headers=self._headers({"Content-Type": "application/json", "Prefer": "return=representation"}),
+                json=[row],
+                timeout=8.0,
+            )
+            if res.status_code in (200, 201):
+                data = res.json()
+                if isinstance(data, list) and data:
+                    return data[0]
         except Exception as exc:
             log.warning("copy_links insert failed: %s", exc)
         return None
@@ -511,13 +523,13 @@ class SupabaseCopyStore:
         if not self.configured or not link_id:
             return
         try:
-            with httpx.Client(timeout=6.0) as client:
-                client.patch(
-                    f"{self.sb_url}/rest/v1/copy_links",
-                    params={"id": f"eq.{link_id}"},
-                    headers=self._headers({"Content-Type": "application/json", "Prefer": "return=minimal"}),
-                    json={"master_volume": master_volume, "copier_volume": copier_volume},
-                )
+            self._client.patch(
+                f"{self.sb_url}/rest/v1/copy_links",
+                params={"id": f"eq.{link_id}"},
+                headers=self._headers({"Content-Type": "application/json", "Prefer": "return=minimal"}),
+                json={"master_volume": master_volume, "copier_volume": copier_volume},
+                timeout=6.0,
+            )
         except Exception as exc:
             log.warning("copy_links volume patch failed for %s: %s", link_id, exc)
 
@@ -525,13 +537,13 @@ class SupabaseCopyStore:
         if not self.configured or not link_id:
             return
         try:
-            with httpx.Client(timeout=6.0) as client:
-                client.patch(
-                    f"{self.sb_url}/rest/v1/copy_links",
-                    params={"id": f"eq.{link_id}"},
-                    headers=self._headers({"Content-Type": "application/json", "Prefer": "return=minimal"}),
-                    json={"status": status, "closed_at": datetime.now(timezone.utc).isoformat()},
-                )
+            self._client.patch(
+                f"{self.sb_url}/rest/v1/copy_links",
+                params={"id": f"eq.{link_id}"},
+                headers=self._headers({"Content-Type": "application/json", "Prefer": "return=minimal"}),
+                json={"status": status, "closed_at": datetime.now(timezone.utc).isoformat()},
+                timeout=6.0,
+            )
         except Exception as exc:
             log.warning("copy_links status patch failed for %s: %s", link_id, exc)
 
@@ -539,17 +551,17 @@ class SupabaseCopyStore:
         if not self.configured:
             return
         try:
-            with httpx.Client(timeout=6.0) as client:
-                client.post(
-                    f"{self.sb_url}/rest/v1/trade_executions",
-                    headers=self._headers(
-                        {
-                            "Content-Type": "application/json",
-                            "Prefer": "resolution=ignore-duplicates,return=minimal",
-                        }
-                    ),
-                    json=[row],
-                )
+            self._client.post(
+                f"{self.sb_url}/rest/v1/trade_executions",
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "Prefer": "resolution=ignore-duplicates,return=minimal",
+                    }
+                ),
+                json=[row],
+                timeout=6.0,
+            )
         except Exception as exc:
             log.warning("trade_executions audit insert failed: %s", exc)
 
@@ -578,19 +590,24 @@ class CopyMirrorDaemon:
         *,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
         route_refresh_s: float = DEFAULT_ROUTE_REFRESH_S,
-        max_workers: int = 16,
+        max_workers: int = 24,
+        inline_slippage_guard: bool = False,
     ) -> None:
         self.pool = pool
         self.store = store
-        self.poll_interval_s = max(0.05, float(poll_interval_s))
+        self.poll_interval_s = max(0.03, float(poll_interval_s))
         self.route_refresh_s = max(1.0, float(route_refresh_s))
+        self.inline_slippage_guard = bool(inline_slippage_guard)
 
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._sync_nudge = threading.Event()
         self._thread: threading.Thread | None = None
+        self._sync_thread: threading.Thread | None = None
+        self._db_thread: threading.Thread | None = None
+        self._db_q: queue.Queue = queue.Queue()
         self._executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(4, int(max_workers)),
+            max_workers=max(6, int(max_workers)),
             thread_name_prefix="copy-mirror-leg",
         )
 
@@ -599,6 +616,10 @@ class CopyMirrorDaemon:
         self._credentials: dict[str, str] = {}
         self._open_links: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
         self._master_states: dict[str, MasterWatchState] = {}
+
+        # Track in-flight async DB mutations so periodic sync never clobbers fresh RAM state
+        self._pending_db_links: dict[str, tuple[tuple[str, str, int], dict[str, Any]]] = {}
+        self._pending_db_closed: set[str] = set()
 
         # Deduplication caches (prevent Finhub Desk actions from being re-mirrored by the watcher).
         # The optional set[str] holds specific copier_account_ids handled by Desk; None means ALL copiers.
@@ -620,17 +641,69 @@ class CopyMirrorDaemon:
         self._stop.clear()
         self._running = True
         self._sync_nudge.set()
+        self._db_thread = threading.Thread(target=self._db_loop, name="mt5-copy-db", daemon=True)
+        self._db_thread.start()
+        self._sync_thread = threading.Thread(target=self._sync_loop, name="mt5-copy-sync", daemon=True)
+        self._sync_thread.start()
         self._thread = threading.Thread(target=self._run_loop, name="mt5-copy-mirror", daemon=True)
         self._thread.start()
-        log.info("CopyMirrorDaemon started (poll=%.0fms, refresh=%.1fs)", self.poll_interval_s * 1000, self.route_refresh_s)
+        log.info(
+            "CopyMirrorDaemon started (poll=%.0fms, refresh=%.1fs, inline_slippage=%s)",
+            self.poll_interval_s * 1000,
+            self.route_refresh_s,
+            self.inline_slippage_guard,
+        )
 
     def stop(self) -> None:
         self._running = False
         self._stop.set()
         self._sync_nudge.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=6.0)
+        try:
+            self._db_q.put_nowait(None)
+        except Exception:
+            pass
+        for thr in (self._thread, self._sync_thread, self._db_thread):
+            if thr and thr.is_alive():
+                thr.join(timeout=4.0)
         self._executor.shutdown(wait=False, cancel_futures=True)
+        close_fn = getattr(self.store, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def _submit_db(self, fn: Any) -> None:
+        """Persist Supabase audit/link writes asynchronously off the hot trade path when daemon is running."""
+        if self._running and self._db_thread and self._db_thread.is_alive():
+            self._db_q.put(fn)
+        else:
+            fn()
+
+    def _db_loop(self) -> None:
+        """Ordered single-worker DB persistence loop (guarantees INSERT commits before subsequent PATCH)."""
+        while True:
+            try:
+                fn = self._db_q.get(timeout=0.5)
+            except queue.Empty:
+                if self._stop.is_set():
+                    break
+                continue
+            if fn is None:
+                break
+            try:
+                fn()
+            except Exception as exc:
+                log.warning("CopyMirrorDaemon DB write error: %s", exc)
+
+    def _sync_loop(self) -> None:
+        """Dedicated background config/credential sync thread — NEVER blocks the 50ms MT5 poll loop."""
+        while not self._stop.is_set():
+            self._sync_nudge.clear()
+            try:
+                self.sync_routes_and_sessions()
+                self._last_sync_mono = time.monotonic()
+            except Exception as exc:
+                log.warning("CopyMirrorDaemon sync error: %s", exc)
+            # Wake up immediately on request_sync() nudge or after route_refresh_s
+            self._sync_nudge.wait(timeout=self.route_refresh_s)
 
     def request_sync(self, user_id: str | None = None) -> None:
         """Clear unlock backoff for user's accounts and trigger an immediate config reload."""
@@ -730,13 +803,9 @@ class CopyMirrorDaemon:
             dq.appendleft({"ts": int(time.time() * 1000), "source": "mt5_external", **event})
 
     def _run_loop(self) -> None:
+        """Hot local-only 50ms MT5 watcher loop — ZERO network/Supabase I/O on this thread."""
         while not self._stop.is_set():
-            now = time.monotonic()
             try:
-                if self._sync_nudge.is_set() or (now - self._last_sync_mono) >= self.route_refresh_s:
-                    self._sync_nudge.clear()
-                    self.sync_routes_and_sessions()
-                    self._last_sync_mono = time.monotonic()
                 self.poll_once()
             except Exception as exc:
                 log.warning("CopyMirrorDaemon loop error: %s", exc)
@@ -773,16 +842,27 @@ class CopyMirrorDaemon:
             self._routes = routes
             self._accounts = accounts
             self._credentials = credentials
-            # Replace open_links from authoritative DB state, while preserving freshly registered
-            # in-memory Desk links still within their short DB-write grace window.
-            fresh_desk_only = {
-                k: v
-                for k, v in self._open_links.items()
-                if k not in links_map
-                and k in self._handled_opens
-                and self._handled_opens[k][0] > now_merge
+            # Filter out links that were already closed locally while their async DB PATCH is in flight
+            filtered_db: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+            for k, rows in links_map.items():
+                kept = [r for r in rows if str(r.get("id") or "") not in self._pending_db_closed]
+                if kept:
+                    filtered_db[k] = kept
+            # Preserve freshly registered in-memory Desk links still within their short DB-write grace window
+            merged: dict[tuple[str, str, int], list[dict[str, Any]]] = {
+                k: list(v) for k, v in filtered_db.items()
             }
-            self._open_links = {**fresh_desk_only, **links_map}
+            for k, v in self._open_links.items():
+                if k not in merged and k in self._handled_opens and self._handled_opens[k][0] > now_merge:
+                    merged[k] = [r for r in v if str(r.get("id") or "") not in self._pending_db_closed]
+            # Preserve links created by async DB inserts that have not yet appeared in Supabase SELECT
+            for lid, (pk, prow) in list(self._pending_db_links.items()):
+                if lid in self._pending_db_closed:
+                    continue
+                bucket = merged.setdefault(pk, [])
+                if not any(str(r.get("id") or "") == lid or int(r.get("copier_ticket") or 0) == int(prow.get("copier_ticket") or 0) for r in bucket):
+                    bucket.append(dict(prow))
+            self._open_links = merged
             # Drop stale master baselines for masters no longer in enabled routes
             active_masters = {str(r["master_account_id"]) for r in routes}
             for mid in list(self._master_states.keys()):
@@ -883,7 +963,12 @@ class CopyMirrorDaemon:
                 continue
 
             try:
-                status, snap, _ = self.pool.forward(master_sess.session_token, "GET", "/snapshot")
+                status, snap, _ = self.pool.forward(
+                    master_sess.session_token,
+                    "GET",
+                    "/snapshot",
+                    params={"fast": "1"},
+                )
             except Exception as exc:
                 with self._lock:
                     st = self._master_states.setdefault(master_id, MasterWatchState())
@@ -936,6 +1021,9 @@ class CopyMirrorDaemon:
                 st.last_poll_ts = time.time()
                 st.last_error = ""
 
+            # Dispatch ALL detected events in this poll tick concurrently (instant multi-position closes/opens!)
+            dispatch_tasks: list[Any] = []
+
             # 1) New market/filled positions
             for ticket, pos in cur_pos.items():
                 if ticket in prev_pos:
@@ -946,7 +1034,9 @@ class CopyMirrorDaemon:
                         already_linked = bool(self._open_links.get((uid, master_id, ticket)))
                     if already_linked:
                         continue
-                self._handle_new_position(uid, master_id, master_account_info, ticket, pos, routes)
+                dispatch_tasks.append(
+                    lambda t=ticket, p=pos: self._handle_new_position(uid, master_id, master_account_info, t, p, routes)
+                )
 
             # 2) Position SL/TP edits & partial closes
             for ticket, pos in cur_pos.items():
@@ -958,27 +1048,43 @@ class CopyMirrorDaemon:
                 cur_sl = round(_num(pos.get("sl")), 5)
                 cur_tp = round(_num(pos.get("tp")), 5)
                 if cur_sl != prev_sl or cur_tp != prev_tp:
-                    self._handle_modify_position(uid, master_id, ticket, pos, routes)
+                    dispatch_tasks.append(
+                        lambda t=ticket, p=pos: self._handle_modify_position(uid, master_id, t, p, routes)
+                    )
 
                 prev_vol = _num(prev.get("volume"))
                 cur_vol = _num(pos.get("volume"))
                 if prev_vol > 0 and cur_vol < prev_vol - 1e-6:
-                    self._handle_partial_close(uid, master_id, ticket, prev_vol, cur_vol, pos)
+                    dispatch_tasks.append(
+                        lambda t=ticket, pv=prev_vol, cv=cur_vol, p=pos: self._handle_partial_close(uid, master_id, t, pv, cv, p)
+                    )
 
             # 3) Full position closes
             for ticket, prev in prev_pos.items():
                 if ticket not in cur_pos:
-                    self._handle_full_close(uid, master_id, ticket, prev)
+                    dispatch_tasks.append(
+                        lambda t=ticket, pr=prev: self._handle_full_close(uid, master_id, t, pr)
+                    )
 
             # 4) New pending orders
             for ticket, order in cur_ord.items():
                 if ticket not in prev_ord:
-                    self._handle_new_pending_order(uid, master_id, master_account_info, ticket, order, routes)
+                    dispatch_tasks.append(
+                        lambda t=ticket, o=order: self._handle_new_pending_order(uid, master_id, master_account_info, t, o, routes)
+                    )
 
             # 5) Canceled pending orders (ignore orders that filled into a live position with same ticket)
             for ticket, prev in prev_ord.items():
                 if ticket not in cur_ord and ticket not in cur_pos:
-                    self._handle_cancel_order(uid, master_id, ticket, prev)
+                    dispatch_tasks.append(
+                        lambda t=ticket, pr=prev: self._handle_cancel_order(uid, master_id, t, pr)
+                    )
+
+            if len(dispatch_tasks) == 1:
+                dispatch_tasks[0]()
+            elif len(dispatch_tasks) > 1:
+                futs = [self._executor.submit(fn) for fn in dispatch_tasks]
+                concurrent.futures.wait(futs, timeout=25.0)
 
     # ── Mirror Handlers (parallel fan-out across unlimited Copiers) ──────────────────────────
 
@@ -1029,8 +1135,28 @@ class CopyMirrorDaemon:
 
             symbol = str(pos.get("symbol") or "").strip()
             max_slip = _num(route.get("max_slippage_pips"), 0.0)
-            needs_live_quote = max_slip > 0 or bool(route.get("invert_side"))
-            spec = self._get_symbol_spec(copier_sess, symbol, force_refresh=needs_live_quote)
+            lot_mode = str(route.get("lot_mode") or "multiplier").strip().lower()
+            invert = bool(route.get("invert_side"))
+            c_side = ("sell" if pos.get("side") == "buy" else "buy") if invert else pos.get("side")
+
+            # Ultra-fast single-hop path: skip pre-order /symbol-spec when worker handles inline slippage guard
+            # (session_worker._op_place_order already normalizes volume/digits and checks live tick slippage).
+            use_inline_slip = self.inline_slippage_guard and not invert
+            need_spec_prefetch = (
+                invert
+                or bool(route.get("skip_below_min"))
+                or lot_mode == "equity_ratio"
+                or (max_slip > 0 and not use_inline_slip)
+            )
+            spec: dict[str, Any] | None = None
+            if need_spec_prefetch:
+                spec = self._get_symbol_spec(copier_sess, symbol, force_refresh=(max_slip > 0 or invert))
+            else:
+                with self._lock:
+                    cached = self._spec_cache.get((copier_sess.session_token, symbol.upper()))
+                    if cached:
+                        spec = cached[1]
+
             vol_res = compute_copy_volume(
                 master_volume=_num(pos.get("volume")),
                 rule=route,
@@ -1054,41 +1180,41 @@ class CopyMirrorDaemon:
                 )
                 return
 
-            # Slippage guard (uses fresh live copier bid/ask, directional adverse check only)
-            c_side = ("sell" if pos.get("side") == "buy" else "buy") if route.get("invert_side") else pos.get("side")
-            copier_px = (spec or {}).get("ask" if c_side == "buy" else "bid")
-            slip = check_slippage_guard(
-                master_price=pos.get("price_open"),
-                copier_price=copier_px,
-                spec=spec,
-                max_slippage_pips=max_slip,
-                side=str(c_side or ""),
-                symbol=symbol,
-            )
-            if not slip["ok"]:
-                log.warning(
-                    "Copy open skipped by slippage guard (%s -> %s, %s %s, master=%s, copier=%s): %s",
-                    master_id,
-                    copier_id,
-                    symbol,
-                    c_side,
-                    pos.get("price_open"),
-                    copier_px,
-                    slip["reason"],
+            # Client-side slippage guard when not delegated inline to session_worker
+            if max_slip > 0 and not use_inline_slip:
+                copier_px = (spec or {}).get("ask" if c_side == "buy" else "bid")
+                slip = check_slippage_guard(
+                    master_price=pos.get("price_open"),
+                    copier_price=copier_px,
+                    spec=spec,
+                    max_slippage_pips=max_slip,
+                    side=str(c_side or ""),
+                    symbol=symbol,
                 )
-                self._append_event(
-                    uid,
-                    {
-                        "action": "open",
-                        "status": "skipped",
-                        "master_account_id": master_id,
-                        "copier_account_id": copier_id,
-                        "symbol": symbol,
-                        "side": c_side,
-                        "detail": slip["reason"],
-                    },
-                )
-                return
+                if not slip["ok"]:
+                    log.warning(
+                        "Copy open skipped by slippage guard (%s -> %s, %s %s, master=%s, copier=%s): %s",
+                        master_id,
+                        copier_id,
+                        symbol,
+                        c_side,
+                        pos.get("price_open"),
+                        copier_px,
+                        slip["reason"],
+                    )
+                    self._append_event(
+                        uid,
+                        {
+                            "action": "open",
+                            "status": "skipped",
+                            "master_account_id": master_id,
+                            "copier_account_id": copier_id,
+                            "symbol": symbol,
+                            "side": c_side,
+                            "detail": slip["reason"],
+                        },
+                    )
+                    return
 
             cid = f"cm-open-{route['id']}-{master_ticket}"
             payload = build_copier_order_payload(
@@ -1103,6 +1229,13 @@ class CopyMirrorDaemon:
                 copier_spec=spec,
                 client_order_id=cid,
             )
+            if max_slip > 0 and use_inline_slip and _num(pos.get("price_open")) > 0:
+                payload["slippage_guard"] = {
+                    "master_price": _num(pos.get("price_open")),
+                    "max_pips": max_slip,
+                }
+
+            t0 = time.monotonic()
             status, res, _ = self.pool.forward(
                 copier_sess.session_token,
                 "POST",
@@ -1110,34 +1243,53 @@ class CopyMirrorDaemon:
                 json_body=payload,
                 is_mutation=True,
             )
+            exec_ms = int(round((time.monotonic() - t0) * 1000))
+            if res.get("skipped"):
+                reason = str(res.get("error") or "Skipped by slippage guard")
+                log.warning("Copy open skipped inline (%s -> %s, %s %s, %dms): %s", master_id, copier_id, symbol, c_side, exec_ms, reason)
+                self._append_event(
+                    uid,
+                    {
+                        "action": "open",
+                        "status": "skipped",
+                        "master_account_id": master_id,
+                        "copier_account_id": copier_id,
+                        "symbol": symbol,
+                        "side": c_side,
+                        "detail": reason,
+                    },
+                )
+                return
+
             ok = status == 200 and bool(res.get("ok"))
             copier_ticket = int(res.get("mt5_ticket") or 0)
 
-            self.store.record_execution_audit(
-                {
-                    "user_id": uid,
-                    "terminal_account_id": copier_id,
-                    "client_order_id": cid,
-                    "action": "place_order",
-                    "symbol": symbol,
-                    "broker_symbol": res.get("broker_symbol"),
-                    "side": payload["side"],
-                    "order_type": "market",
-                    "volume": res.get("volume") or payload["volume"],
-                    "requested_price": res.get("requested_price"),
-                    "filled_price": res.get("filled_price"),
-                    "sl": res.get("sl"),
-                    "tp": res.get("tp"),
-                    "mt5_ticket": copier_ticket or None,
-                    "mt5_retcode": res.get("mt5_retcode"),
-                    "status": "filled" if ok else "rejected",
-                    "error": res.get("error"),
-                    "setup_tag": "copy:mt5_external",
-                }
-            )
+            audit_row = {
+                "user_id": uid,
+                "terminal_account_id": copier_id,
+                "client_order_id": cid,
+                "action": "place_order",
+                "symbol": symbol,
+                "broker_symbol": res.get("broker_symbol"),
+                "side": payload["side"],
+                "order_type": "market",
+                "volume": res.get("volume") or payload["volume"],
+                "requested_price": res.get("requested_price"),
+                "filled_price": res.get("filled_price"),
+                "sl": res.get("sl"),
+                "tp": res.get("tp"),
+                "mt5_ticket": copier_ticket or None,
+                "mt5_retcode": res.get("mt5_retcode"),
+                "status": "filled" if ok else "rejected",
+                "error": res.get("error"),
+                "setup_tag": "copy:mt5_external",
+            }
+            self._submit_db(lambda row=audit_row: self.store.record_execution_audit(row))
 
             if ok and copier_ticket > 0:
+                link_id = str(uuid.uuid4())
                 link_row = {
+                    "id": link_id,
                     "user_id": uid,
                     "route_id": route.get("id"),
                     "master_account_id": master_id,
@@ -1151,20 +1303,27 @@ class CopyMirrorDaemon:
                     "copier_volume": _num(res.get("volume") or payload["volume"]),
                     "status": "open",
                 }
-                saved = self.store.insert_copy_link(link_row)
-                stored = saved or link_row
                 with self._lock:
-                    self._open_links.setdefault(key, []).append(stored)
+                    self._open_links.setdefault(key, []).append(link_row)
+                    self._pending_db_links[link_id] = (key, link_row)
+
+                def _persist_open(lid: str = link_id, row: dict[str, Any] = dict(link_row)) -> None:
+                    self.store.insert_copy_link(row)
+                    with self._lock:
+                        self._pending_db_links.pop(lid, None)
+
+                self._submit_db(_persist_open)
                 log.info(
-                    "Copied external open #%s (%s %s %s lots) -> copier %s #%s (%s lots @ %s)",
+                    "Copied external open #%s (%s %s %s lots) -> copier %s #%s (%s lots @ %s) in %dms",
                     master_ticket,
                     symbol,
                     payload["side"],
                     pos.get("volume"),
                     copier_id,
                     copier_ticket,
-                    stored["copier_volume"],
+                    link_row["copier_volume"],
                     res.get("filled_price"),
+                    exec_ms,
                 )
                 self._append_event(
                     uid,
@@ -1177,7 +1336,7 @@ class CopyMirrorDaemon:
                         "copier_ticket": copier_ticket,
                         "symbol": symbol,
                         "side": payload["side"],
-                        "volume": stored["copier_volume"],
+                        "volume": link_row["copier_volume"],
                         "detail": f"#{copier_ticket}" + (f" @ {res['filled_price']}" if res.get("filled_price") else ""),
                     },
                 )
@@ -1279,30 +1438,31 @@ class CopyMirrorDaemon:
             )
             ok = status == 200 and bool(res.get("ok"))
             copier_ticket = int(res.get("mt5_ticket") or 0)
-            self.store.record_execution_audit(
-                {
-                    "user_id": uid,
-                    "terminal_account_id": copier_id,
-                    "client_order_id": cid,
-                    "action": "place_order",
-                    "symbol": symbol,
-                    "broker_symbol": res.get("broker_symbol"),
-                    "side": payload["side"],
-                    "order_type": payload["order_type"],
-                    "volume": res.get("volume") or payload["volume"],
-                    "requested_price": res.get("requested_price") or payload.get("price"),
-                    "filled_price": res.get("filled_price"),
-                    "sl": res.get("sl"),
-                    "tp": res.get("tp"),
-                    "mt5_ticket": copier_ticket or None,
-                    "mt5_retcode": res.get("mt5_retcode"),
-                    "status": "placed" if ok else "rejected",
-                    "error": res.get("error"),
-                    "setup_tag": "copy:mt5_external",
-                }
-            )
+            audit_row = {
+                "user_id": uid,
+                "terminal_account_id": copier_id,
+                "client_order_id": cid,
+                "action": "place_order",
+                "symbol": symbol,
+                "broker_symbol": res.get("broker_symbol"),
+                "side": payload["side"],
+                "order_type": payload["order_type"],
+                "volume": res.get("volume") or payload["volume"],
+                "requested_price": res.get("requested_price") or payload.get("price"),
+                "filled_price": res.get("filled_price"),
+                "sl": res.get("sl"),
+                "tp": res.get("tp"),
+                "mt5_ticket": copier_ticket or None,
+                "mt5_retcode": res.get("mt5_retcode"),
+                "status": "placed" if ok else "rejected",
+                "error": res.get("error"),
+                "setup_tag": "copy:mt5_external",
+            }
+            self._submit_db(lambda row=audit_row: self.store.record_execution_audit(row))
             if ok and copier_ticket > 0:
+                link_id = str(uuid.uuid4())
                 link_row = {
+                    "id": link_id,
                     "user_id": uid,
                     "route_id": route.get("id"),
                     "master_account_id": master_id,
@@ -1316,9 +1476,16 @@ class CopyMirrorDaemon:
                     "copier_volume": _num(res.get("volume") or payload["volume"]),
                     "status": "open",
                 }
-                saved = self.store.insert_copy_link(link_row)
                 with self._lock:
-                    self._open_links.setdefault(key, []).append(saved or link_row)
+                    self._open_links.setdefault(key, []).append(link_row)
+                    self._pending_db_links[link_id] = (key, link_row)
+
+                def _persist_pnd(lid: str = link_id, row: dict[str, Any] = dict(link_row)) -> None:
+                    self.store.insert_copy_link(row)
+                    with self._lock:
+                        self._pending_db_links.pop(lid, None)
+
+                self._submit_db(_persist_pnd)
                 log.info(
                     "Copied external pending #%s (%s %s %s lots @ %s) -> copier %s #%s",
                     master_ticket,
@@ -1497,10 +1664,19 @@ class CopyMirrorDaemon:
                 lnk["master_volume"] = cur_vol
                 lnk["copier_volume"] = remaining
                 if lnk.get("id"):
+                    lid = str(lnk["id"])
                     if remaining <= 1e-6:
-                        self.store.mark_copy_link_status(str(lnk["id"]), "closed")
+                        with self._lock:
+                            self._pending_db_closed.add(lid)
+
+                        def _mark_part_closed(link_id: str = lid) -> None:
+                            self.store.mark_copy_link_status(link_id, "closed")
+                            with self._lock:
+                                self._pending_db_closed.discard(link_id)
+
+                        self._submit_db(_mark_part_closed)
                     else:
-                        self.store.update_copy_link_volumes(str(lnk["id"]), cur_vol, remaining)
+                        self._submit_db(lambda link_id=lid, mv=cur_vol, cv=remaining: self.store.update_copy_link_volumes(link_id, mv, cv))
                 self._append_event(
                     uid,
                     {
@@ -1547,6 +1723,7 @@ class CopyMirrorDaemon:
             if copier_sess is None:
                 return
             cid = f"cm-cls-{lnk.get('id') or lnk['copier_ticket']}"
+            t0 = time.monotonic()
             status, res, _ = self.pool.forward(
                 copier_sess.session_token,
                 "POST",
@@ -1554,10 +1731,28 @@ class CopyMirrorDaemon:
                 json_body={"client_order_id": cid},
                 is_mutation=True,
             )
+            exec_ms = int(round((time.monotonic() - t0) * 1000))
             ok = status == 200 and bool(res.get("ok"))
             already_gone = "not found" in str(res.get("error") or "").lower()
             if (ok or already_gone) and lnk.get("id"):
-                self.store.mark_copy_link_status(str(lnk["id"]), "closed")
+                lid = str(lnk["id"])
+                with self._lock:
+                    self._pending_db_closed.add(lid)
+
+                def _mark_closed(link_id: str = lid) -> None:
+                    self.store.mark_copy_link_status(link_id, "closed")
+                    with self._lock:
+                        self._pending_db_closed.discard(link_id)
+
+                self._submit_db(_mark_closed)
+            log.info(
+                "Copied external close #%s -> copier %s #%s (%s) in %dms",
+                master_ticket,
+                copier_id,
+                lnk["copier_ticket"],
+                "ok" if (ok or already_gone) else (res.get("error") or f"HTTP {status}"),
+                exec_ms,
+            )
             self._append_event(
                 uid,
                 {
@@ -1615,7 +1810,16 @@ class CopyMirrorDaemon:
             )
             ok = status == 200 and bool(res.get("ok"))
             if lnk.get("id"):
-                self.store.mark_copy_link_status(str(lnk["id"]), "canceled")
+                lid = str(lnk["id"])
+                with self._lock:
+                    self._pending_db_closed.add(lid)
+
+                def _mark_canceled(link_id: str = lid) -> None:
+                    self.store.mark_copy_link_status(link_id, "canceled")
+                    with self._lock:
+                        self._pending_db_closed.discard(link_id)
+
+                self._submit_db(_mark_canceled)
             self._append_event(
                 uid,
                 {
