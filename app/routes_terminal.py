@@ -449,6 +449,55 @@ def _strip_internal(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any
     return clean, meta
 
 
+async def _notify_copy_daemon_handled(
+    app,
+    *,
+    user_id: str,
+    master_account_id: Any,
+    action: str,
+    master_ticket: Any,
+    links: list[dict[str, Any]] | None = None,
+    copier_account_ids: list[str] | None = None,
+    sl: Any = None,
+    tp: Any = None,
+) -> None:
+    """Inform the local 24/7 CopyMirrorDaemon of Desk-originated actions to prevent double-copying."""
+    if not master_account_id or not master_ticket:
+        return
+    try:
+        await _call_pool(
+            app,
+            "POST",
+            "/copy/mark-handled",
+            json_body={
+                "user_id": str(user_id),
+                "master_account_id": str(master_account_id),
+                "action": action,
+                "master_ticket": int(master_ticket),
+                **({"links": links} if links else {}),
+                **({"copier_account_ids": copier_account_ids} if copier_account_ids is not None else {}),
+                **({"sl": sl} if sl is not None else {}),
+                **({"tp": tp} if tp is not None else {}),
+            },
+            timeout=2.5,
+        )
+    except Exception:
+        pass
+
+
+async def _nudge_copy_daemon_sync(app, user_id: str) -> None:
+    try:
+        await _call_pool(
+            app,
+            "POST",
+            "/copy/sync",
+            json_body={"user_id": str(user_id)},
+            timeout=2.5,
+        )
+    except Exception:
+        pass
+
+
 @router.options("/{full_path:path}")
 async def terminal_options(request: Request, full_path: str):
     return Response(status_code=204, headers=_cors_headers(request))
@@ -586,6 +635,8 @@ async def unlock_session(
                 terminal_account_id,
                 has_saved_credentials=True if saved_ok else None,
             )
+            if saved_ok:
+                await _nudge_copy_daemon_sync(request.app, str(user["id"]))
     return JSONResponse(res_body, status_code=status, headers=headers)
 
 
@@ -609,7 +660,7 @@ async def keepalive_sessions(
         request.app,
         "POST",
         "/sessions/keepalive",
-        json_body={"user_id": str(user["id"]), "session_tokens": [str(t) for t in tokens[:16]]},
+        json_body={"user_id": str(user["id"]), "session_tokens": [str(t) for t in tokens[:128]]},
         timeout=8.0,
     )
     return JSONResponse(res_body, status_code=status, headers=headers)
@@ -726,6 +777,27 @@ async def place_order(
     )
     clean, meta = _strip_internal(raw)
 
+    if meta.get("account_id") and clean.get("ok") and clean.get("mt5_ticket"):
+        managed_list = body.get("desk_managed_copiers")
+        if isinstance(managed_list, list):
+            if managed_list:
+                await _notify_copy_daemon_handled(
+                    request.app,
+                    user_id=str(user["id"]),
+                    master_account_id=meta["account_id"],
+                    action="open",
+                    master_ticket=clean["mt5_ticket"],
+                    copier_account_ids=[str(c) for c in managed_list if c],
+                )
+        elif body.get("desk_managed_copy"):
+            await _notify_copy_daemon_handled(
+                request.app,
+                user_id=str(user["id"]),
+                master_account_id=meta["account_id"],
+                action="open",
+                master_ticket=clean["mt5_ticket"],
+            )
+
     if meta.get("account_id") and not clean.get("deduplicated"):
         await _record_execution_audit(
             request,
@@ -788,6 +860,30 @@ async def modify_position(
         timeout=20.0,
     )
     clean, meta = _strip_internal(raw)
+    if meta.get("account_id") and clean.get("ok"):
+        managed_list = body.get("desk_managed_copiers")
+        if isinstance(managed_list, list):
+            if managed_list:
+                await _notify_copy_daemon_handled(
+                    request.app,
+                    user_id=str(user["id"]),
+                    master_account_id=meta["account_id"],
+                    action="modify",
+                    master_ticket=ticket,
+                    copier_account_ids=[str(c) for c in managed_list if c],
+                    sl=body.get("sl"),
+                    tp=body.get("tp"),
+                )
+        else:
+            await _notify_copy_daemon_handled(
+                request.app,
+                user_id=str(user["id"]),
+                master_account_id=meta["account_id"],
+                action="modify",
+                master_ticket=ticket,
+                sl=body.get("sl"),
+                tp=body.get("tp"),
+            )
     if meta.get("account_id"):
         await _record_execution_audit(
             request,
@@ -842,6 +938,26 @@ async def close_position(
         timeout=25.0,
     )
     clean, meta = _strip_internal(raw)
+    if meta.get("account_id") and clean.get("ok"):
+        managed_list = body.get("desk_managed_copiers")
+        if isinstance(managed_list, list):
+            if managed_list:
+                await _notify_copy_daemon_handled(
+                    request.app,
+                    user_id=str(user["id"]),
+                    master_account_id=meta["account_id"],
+                    action="close",
+                    master_ticket=ticket,
+                    copier_account_ids=[str(c) for c in managed_list if c],
+                )
+        else:
+            await _notify_copy_daemon_handled(
+                request.app,
+                user_id=str(user["id"]),
+                master_account_id=meta["account_id"],
+                action="close",
+                master_ticket=ticket,
+            )
     if meta.get("account_id") and not clean.get("deduplicated"):
         await _record_execution_audit(
             request,
@@ -869,6 +985,7 @@ async def close_position(
 async def cancel_order(
     ticket: int,
     request: Request,
+    desk_managed_copiers: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
     x_terminal_session: str | None = Header(default=None),
 ):
@@ -888,6 +1005,26 @@ async def cancel_order(
         timeout=20.0,
     )
     clean, meta = _strip_internal(raw)
+    if meta.get("account_id") and clean.get("ok"):
+        if desk_managed_copiers is None:
+            await _notify_copy_daemon_handled(
+                request.app,
+                user_id=str(user["id"]),
+                master_account_id=meta["account_id"],
+                action="cancel",
+                master_ticket=ticket,
+            )
+        elif desk_managed_copiers != "none":
+            managed_ids = [c.strip() for c in desk_managed_copiers.split(",") if c.strip()]
+            if managed_ids:
+                await _notify_copy_daemon_handled(
+                    request.app,
+                    user_id=str(user["id"]),
+                    master_account_id=meta["account_id"],
+                    action="cancel",
+                    master_ticket=ticket,
+                    copier_account_ids=managed_ids,
+                )
     if meta.get("account_id"):
         await _record_execution_audit(
             request,
@@ -993,11 +1130,12 @@ async def place_copy_orders(
         return {
             **clean,
             "http_status": status,
+            "_account_id": meta.get("account_id"),
             **({"route_id": route_id} if route_id else {}),
         }
 
     tasks = [_send_leg(master_token, master_order)]
-    for leg in copier_legs[:8]:
+    for leg in copier_legs[:100]:
         if not isinstance(leg, dict):
             continue
         c_tok = str(leg.get("session_token") or "").strip()
@@ -1006,11 +1144,57 @@ async def place_copy_orders(
             tasks.append(_send_leg(c_tok, c_ord, route_id=str(leg.get("route_id") or "")))
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
-    master_res = results[0] if not isinstance(results[0], Exception) else {"ok": False, "error": str(results[0]), "http_status": 502}
-    copier_res = [
+    raw_master = results[0] if not isinstance(results[0], Exception) else {"ok": False, "error": str(results[0]), "http_status": 502}
+    raw_copiers = [
         (r if not isinstance(r, Exception) else {"ok": False, "error": str(r), "http_status": 502})
         for r in results[1:]
     ]
+
+    # Register Master ticket + copier legs with the 24/7 CopyMirrorDaemon so it never double-copies
+    # and can mirror subsequent SL/TP edits or closes made later from MT5 mobile!
+    master_acc_ref = raw_master.get("_account_id")
+    master_ticket = raw_master.get("mt5_ticket")
+    if raw_master.get("ok") and master_acc_ref and master_ticket:
+        clean_master_id = str(master_acc_ref)[3:] if str(master_acc_ref).startswith("ta:") else str(master_acc_ref)
+        daemon_links = []
+        attempted_copier_ids: list[str] = []
+        for leg in raw_copiers:
+            c_acc = leg.get("_account_id")
+            if c_acc:
+                clean_c_id = str(c_acc)[3:] if str(c_acc).startswith("ta:") else str(c_acc)
+                if clean_c_id not in attempted_copier_ids:
+                    attempted_copier_ids.append(clean_c_id)
+            c_tkt = leg.get("mt5_ticket")
+            if leg.get("ok") and c_acc and c_tkt:
+                clean_c_id = str(c_acc)[3:] if str(c_acc).startswith("ta:") else str(c_acc)
+                daemon_links.append(
+                    {
+                        "user_id": user_id,
+                        "route_id": leg.get("route_id") or None,
+                        "master_account_id": clean_master_id,
+                        "copier_account_id": clean_c_id,
+                        "master_ticket": int(master_ticket),
+                        "copier_ticket": int(c_tkt),
+                        "symbol": str(leg.get("broker_symbol") or master_order.get("symbol") or ""),
+                        "side": str(master_order.get("side") or "buy"),
+                        "order_type": str(master_order.get("order_type") or "market"),
+                        "master_volume": float(raw_master.get("volume") or master_order.get("volume") or 0),
+                        "copier_volume": float(leg.get("volume") or 0),
+                        "status": "open",
+                    }
+                )
+        await _notify_copy_daemon_handled(
+            request.app,
+            user_id=user_id,
+            master_account_id=master_acc_ref,
+            action="open",
+            master_ticket=master_ticket,
+            links=daemon_links,
+            copier_account_ids=attempted_copier_ids,
+        )
+
+    master_res = {k: v for k, v in raw_master.items() if k != "_account_id"}
+    copier_res = [{k: v for k, v in r.items() if k != "_account_id"} for r in raw_copiers]
     master_status = int(master_res.get("http_status") or (200 if master_res.get("ok") else 422))
     return JSONResponse(
         {
@@ -1021,6 +1205,44 @@ async def place_copy_orders(
         status_code=200 if master_res.get("ok") else master_status,
         headers=headers,
     )
+
+
+@router.get("/copy/status")
+async def get_copy_mirror_status(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    headers = _cors_headers(request)
+    user = await _verify_supabase_user(request, authorization)
+    if not user:
+        return JSONResponse({"error": "Unauthorized"}, status_code=401, headers=headers)
+    status, body = await _call_pool(
+        request.app,
+        "GET",
+        "/copy/status",
+        params={"user_id": str(user["id"])},
+        timeout=6.0,
+    )
+    return JSONResponse(body, status_code=status, headers=headers)
+
+
+@router.post("/copy/sync")
+async def trigger_copy_mirror_sync(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    headers = _cors_headers(request)
+    user = await _verify_supabase_user(request, authorization)
+    if not user:
+        return JSONResponse({"error": "Unauthorized"}, status_code=401, headers=headers)
+    status, body = await _call_pool(
+        request.app,
+        "POST",
+        "/copy/sync",
+        json_body={"user_id": str(user["id"])},
+        timeout=6.0,
+    )
+    return JSONResponse(body, status_code=status, headers=headers)
 
 
 @router.websocket("/ws")

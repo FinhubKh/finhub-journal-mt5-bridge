@@ -1,7 +1,8 @@
 """Isolated Interactive Session-1 Trade Pool Manager (127.0.0.1:8790).
 
-Manages a pool of dedicated portable MT5 trade terminals (C:\\finhubkh\\mt5-trade-1..4),
-spawning one isolated session_worker subprocess per unlocked trader session.
+Manages a dynamically scalable pool of dedicated portable MT5 trade terminals
+(C:\\finhubkh\\mt5-trade-1..N), spawning one isolated session_worker subprocess per unlocked
+trader session and running the 24/7 CopyMirrorDaemon for phone/external MT5 copy trading.
 Master passwords live ONLY in child process RAM and are never stored on disk, Redis, or logs.
 """
 
@@ -12,7 +13,9 @@ import json
 import logging
 import os
 import queue
+import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -29,6 +32,8 @@ from fastapi.responses import JSONResponse
 
 log = logging.getLogger("mt5_trade_pool")
 
+DEFAULT_SOURCE_TERMINAL_DIR = r"C:\finhubkh\mt5-portable"
+DEFAULT_SLOTS_BASE_DIR = r"C:\finhubkh"
 DEFAULT_TRADE_SLOTS = [
     r"C:\finhubkh\mt5-trade-1\terminal64.exe",
     r"C:\finhubkh\mt5-trade-2\terminal64.exe",
@@ -36,8 +41,104 @@ DEFAULT_TRADE_SLOTS = [
     r"C:\finhubkh\mt5-trade-4\terminal64.exe",
 ]
 DEFAULT_BASE_PORT = 8811
-DEFAULT_IDLE_TIMEOUT_S = 43200  # 12 hours (covers full trading day; keepalive extends further)
-MAX_MUTATIONS_PER_SECOND = 5
+DEFAULT_IDLE_TIMEOUT_S = 43200  # 12 hours (covers full trading day; keepalive & copy daemon extend further)
+DEFAULT_MAX_DYNAMIC_SLOTS = 64
+MIN_FREE_RAM_MB = 384
+MAX_MUTATIONS_PER_SECOND = 25
+
+
+def discover_existing_trade_slots(base_dir: str = DEFAULT_SLOTS_BASE_DIR) -> list[str]:
+    """Find all existing mt5-trade-N/terminal64.exe directories sorted numerically."""
+    root = Path(base_dir)
+    if not root.is_dir():
+        return []
+    found: list[tuple[int, str]] = []
+    for child in root.iterdir():
+        m = re.fullmatch(r"mt5-trade-(\d+)", child.name, re.IGNORECASE)
+        if not m or not child.is_dir():
+            continue
+        exe = child / "terminal64.exe"
+        if exe.is_file():
+            found.append((int(m.group(1)), str(exe)))
+    found.sort(key=lambda pair: pair[0])
+    return [p for _, p in found]
+
+
+def _check_sufficient_ram(min_free_mb: int = MIN_FREE_RAM_MB) -> None:
+    if min_free_mb <= 0:
+        return
+    try:
+        import psutil  # type: ignore
+
+        avail_mb = psutil.virtual_memory().available / (1024 * 1024)
+        if avail_mb < min_free_mb:
+            raise OverflowError(
+                f"VPS memory is too low ({int(avail_mb)} MB free) to launch another MT5 terminal slot."
+            )
+    except ImportError:
+        return
+
+
+def provision_portable_trade_slot(
+    next_index: int,
+    *,
+    source_terminal_dir: str = DEFAULT_SOURCE_TERMINAL_DIR,
+    base_dir: str = DEFAULT_SLOTS_BASE_DIR,
+    min_free_ram_mb: int = MIN_FREE_RAM_MB,
+) -> str:
+    """Clone mt5-portable into mt5-trade-{next_index} on demand so users can connect unlimited accounts."""
+    _check_sufficient_ram(min_free_ram_mb)
+
+    src = Path(source_terminal_dir)
+    if not (src / "terminal64.exe").is_file():
+        raise OverflowError(
+            f"Cannot auto-provision MT5 trade slot #{next_index}: template not found at {source_terminal_dir}"
+        )
+
+    dest = Path(base_dir) / f"mt5-trade-{next_index}"
+    exe = dest / "terminal64.exe"
+    if not exe.is_file():
+        dest.mkdir(parents=True, exist_ok=True)
+        log.info("Auto-provisioning new MT5 trade slot %s from %s ...", dest, src)
+        if sys.platform == "win32":
+            res = subprocess.run(
+                [
+                    "robocopy",
+                    str(src),
+                    str(dest),
+                    "/E",
+                    "/NFL",
+                    "/NDL",
+                    "/NJH",
+                    "/NJS",
+                    "/XD",
+                    "Logs",
+                    "logs",
+                    r"MQL5\Logs",
+                    r"Bases\History",
+                    "Temp",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if res.returncode >= 8:
+                raise RuntimeError(f"Failed cloning MT5 slot #{next_index} (robocopy exit {res.returncode})")
+        else:
+            def _ignore(_dir: str, names: list[str]) -> set[str]:
+                return {n for n in names if n.lower() in ("logs", "temp", "history")}
+
+            shutil.copytree(src, dest, dirs_exist_ok=True, ignore=_ignore)
+
+    # Mark portable and sanitize common.ini so external Python API + AutoTrading are enabled
+    try:
+        (dest / "portable.txt").write_text("", encoding="ascii")
+    except OSError:
+        pass
+    from trading.session_worker import _prepare_slot_config
+
+    _prepare_slot_config(str(exe))
+    return str(exe)
 
 
 @dataclass
@@ -67,24 +168,46 @@ class TradePoolManager:
         slot_paths: list[str] | None = None,
         base_port: int = DEFAULT_BASE_PORT,
         idle_timeout_s: int = DEFAULT_IDLE_TIMEOUT_S,
+        auto_provision: bool = False,
+        max_dynamic_slots: int = DEFAULT_MAX_DYNAMIC_SLOTS,
+        source_terminal_dir: str = DEFAULT_SOURCE_TERMINAL_DIR,
+        slots_base_dir: str = DEFAULT_SLOTS_BASE_DIR,
         python_executable: str | None = None,
         spawn_worker_fn: Callable[..., tuple[Any, dict[str, Any]]] | None = None,
         forward_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
+        provision_slot_fn: Callable[[int], str] | None = None,
     ) -> None:
         self.slot_paths = list(slot_paths or DEFAULT_TRADE_SLOTS)
         self.base_port = int(base_port)
         self.idle_timeout_s = int(idle_timeout_s)
+        self.auto_provision = bool(auto_provision)
+        self.max_dynamic_slots = max(len(self.slot_paths), int(max_dynamic_slots or 0))
+        self.source_terminal_dir = str(source_terminal_dir or DEFAULT_SOURCE_TERMINAL_DIR)
+        self.slots_base_dir = str(slots_base_dir or DEFAULT_SLOTS_BASE_DIR)
         self.python_executable = python_executable or sys.executable
         self._spawn_worker_fn = spawn_worker_fn or self._default_spawn_worker
         self._forward_fn = forward_fn or self._default_forward
+        self._provision_slot_fn = provision_slot_fn or self._default_provision_slot
 
         self._lock = threading.RLock()
+        self._provision_lock = threading.Lock()
         self._sessions: dict[str, TradeSession] = {}  # session_token -> TradeSession
         self._by_owner: dict[tuple[str, str], str] = {}  # (user_id, account_id) -> session_token
         self._used_slots: set[int] = set()
+        self._copy_daemon: Any = None
 
         self._stop_reaper = threading.Event()
         self._reaper_thread: threading.Thread | None = None
+
+    def attach_copy_daemon(self, daemon: Any) -> None:
+        self._copy_daemon = daemon
+
+    def _default_provision_slot(self, next_index: int) -> str:
+        return provision_portable_trade_slot(
+            next_index,
+            source_terminal_dir=self.source_terminal_dir,
+            base_dir=self.slots_base_dir,
+        )
 
     def start_reaper(self) -> None:
         if self._reaper_thread and self._reaper_thread.is_alive():
@@ -125,22 +248,60 @@ class TradePoolManager:
         self.reap_idle_sessions()
         with self._lock:
             active = len(self._sessions)
-            total = len(self.slot_paths)
-        return {
-            "ok": total > 0,
+            provisioned = len(self.slot_paths)
+            ceiling = self.max_dynamic_slots if self.auto_provision else provisioned
+        out: dict[str, Any] = {
+            "ok": provisioned > 0,
             "service": "finhubkh-mt5-trade-pool",
             "active_sessions": active,
-            "available_slots": max(0, total - active),
-            "max_slots": total,
+            "provisioned_slots": provisioned,
+            "available_slots": max(0, ceiling - active),
+            "max_slots": ceiling,
+            "auto_provision": self.auto_provision,
             "idle_timeout_s": self.idle_timeout_s,
             "time": datetime.now(timezone.utc).isoformat(),
         }
+        if self._copy_daemon is not None:
+            out["copy_daemon"] = self._copy_daemon.summary()
+        return out
 
-    def _pick_free_slot(self) -> int | None:
+    def _pick_free_slot_locked(self) -> int | None:
         for idx in range(len(self.slot_paths)):
             if idx not in self._used_slots:
                 return idx
         return None
+
+    def _acquire_slot(self) -> tuple[int, str, int]:
+        """Lease a free slot, auto-provisioning a new portable MT5 slot on demand if needed."""
+        with self._lock:
+            slot_idx = self._pick_free_slot_locked()
+            if slot_idx is not None:
+                self._used_slots.add(slot_idx)
+                return slot_idx, self.slot_paths[slot_idx], self.base_port + slot_idx
+            if not self.auto_provision or len(self.slot_paths) >= self.max_dynamic_slots:
+                raise OverflowError(
+                    "All live trading terminal slots are currently busy. Please wait a moment and try again."
+                )
+
+        # Serialize slot cloning while keeping self._lock free for active trade traffic
+        with self._provision_lock:
+            with self._lock:
+                slot_idx = self._pick_free_slot_locked()
+                if slot_idx is not None:
+                    self._used_slots.add(slot_idx)
+                    return slot_idx, self.slot_paths[slot_idx], self.base_port + slot_idx
+                if len(self.slot_paths) >= self.max_dynamic_slots:
+                    raise OverflowError(
+                        "Maximum concurrent live trading terminal slots reached on this server."
+                    )
+                next_num = len(self.slot_paths) + 1
+
+            new_path = self._provision_slot_fn(next_num)
+            with self._lock:
+                slot_idx = len(self.slot_paths)
+                self.slot_paths.append(new_path)
+                self._used_slots.add(slot_idx)
+                return slot_idx, new_path, self.base_port + slot_idx
 
     def _default_spawn_worker(
         self,
@@ -281,16 +442,7 @@ class TradePoolManager:
 
         self.reap_idle_sessions()
 
-        with self._lock:
-            slot_idx = self._pick_free_slot()
-            if slot_idx is None:
-                raise OverflowError(
-                    "All live trading terminal slots are currently busy. Please wait a moment and try again."
-                )
-            self._used_slots.add(slot_idx)
-            terminal_path = self.slot_paths[slot_idx]
-            port = self.base_port + slot_idx
-
+        slot_idx, terminal_path, port = self._acquire_slot()
         worker_secret = secrets.token_urlsafe(24)
         session_token = secrets.token_urlsafe(32)
         try:
@@ -336,6 +488,23 @@ class TradePoolManager:
                 # Worker crashed — clean up immediately
                 self._cleanup_locked(session_token)
                 raise KeyError("Trading session worker disconnected. Please unlock again.")
+            if touch:
+                sess.last_active = time.monotonic()
+            return sess
+
+    def get_session_by_owner(self, user_id: str, account_id: str, *, touch: bool = True) -> TradeSession | None:
+        """Look up an active session by (user_id, account_id) without raising."""
+        with self._lock:
+            tok = self._by_owner.get((str(user_id), str(account_id)))
+            if not tok:
+                return None
+            sess = self._sessions.get(tok)
+            if sess is None:
+                self._by_owner.pop((str(user_id), str(account_id)), None)
+                return None
+            if sess.process is not None and sess.process.poll() is not None:
+                self._cleanup_locked(tok)
+                return None
             if touch:
                 sess.last_active = time.monotonic()
             return sess
@@ -414,7 +583,10 @@ class TradePoolManager:
         return status, body, sess
 
 
-def create_pool_app(manager: TradePoolManager, pool_secret: str = "") -> FastAPI:
+def create_pool_app(manager: TradePoolManager, pool_secret: str = "", copy_daemon: Any = None) -> FastAPI:
+    if copy_daemon is not None:
+        manager.attach_copy_daemon(copy_daemon)
+
     def _auth(token: str | None) -> None:
         if pool_secret and token != pool_secret:
             raise HTTPException(status_code=401, detail="Unauthorized pool call")
@@ -422,7 +594,11 @@ def create_pool_app(manager: TradePoolManager, pool_secret: str = "") -> FastAPI
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         manager.start_reaper()
+        if copy_daemon is not None:
+            copy_daemon.start()
         yield
+        if copy_daemon is not None:
+            copy_daemon.stop()
         manager.stop_all()
 
     app = FastAPI(title="finhubkh-mt5-trade-pool", lifespan=lifespan)
@@ -430,6 +606,71 @@ def create_pool_app(manager: TradePoolManager, pool_secret: str = "") -> FastAPI
     @app.get("/health")
     def health():
         return manager.health()
+
+    @app.get("/copy/status")
+    def copy_status(
+        user_id: str = Query(""),
+        x_pool_token: str | None = Header(default=None),
+    ):
+        _auth(x_pool_token)
+        if not user_id:
+            return JSONResponse({"error": "user_id is required"}, status_code=400)
+        if copy_daemon is None:
+            pool_h = manager.health()
+            return {
+                "ok": True,
+                "daemon_running": False,
+                "poll_ms": 250,
+                "active_routes": 0,
+                "watched_masters": [],
+                "copiers": [],
+                "recent_events": [],
+                "slots": {
+                    "active_sessions": pool_h["active_sessions"],
+                    "provisioned_slots": pool_h["provisioned_slots"],
+                    "max_slots": pool_h["max_slots"],
+                    "auto_provision": pool_h["auto_provision"],
+                },
+            }
+        return copy_daemon.status_for_user(user_id)
+
+    @app.post("/copy/sync")
+    def copy_sync(
+        body: dict[str, Any],
+        x_pool_token: str | None = Header(default=None),
+    ):
+        _auth(x_pool_token)
+        uid = str(body.get("user_id") or "").strip() or None
+        if copy_daemon is not None:
+            copy_daemon.request_sync(user_id=uid)
+            return {"ok": True, "synced": True}
+        return {"ok": True, "synced": False}
+
+    @app.post("/copy/mark-handled")
+    def copy_mark_handled(
+        body: dict[str, Any],
+        x_pool_token: str | None = Header(default=None),
+    ):
+        _auth(x_pool_token)
+        if copy_daemon is not None:
+            try:
+                copy_daemon.mark_desk_action(
+                    user_id=str(body.get("user_id") or ""),
+                    master_account_id=str(body.get("master_account_id") or ""),
+                    action=str(body.get("action") or "open"),
+                    master_ticket=int(body.get("master_ticket") or 0),
+                    links=body.get("links") if isinstance(body.get("links"), list) else None,
+                    copier_account_ids=(
+                        body.get("copier_account_ids")
+                        if isinstance(body.get("copier_account_ids"), list)
+                        else None
+                    ),
+                    sl=body.get("sl"),
+                    tp=body.get("tp"),
+                )
+            except Exception as exc:
+                log.debug("copy_mark_handled ignored: %s", exc)
+        return {"ok": True}
 
     @app.post("/sessions/unlock")
     def unlock(body: dict[str, Any], x_pool_token: str | None = Header(default=None)):
@@ -605,23 +846,65 @@ def main() -> None:
     def _get(name: str, default: str = "") -> str:
         return (os.environ.get(name) or env.get(name) or default).strip()
 
+    slots_base_dir = _get("MT5_TRADE_SLOTS_BASE_DIR", DEFAULT_SLOTS_BASE_DIR)
+    source_terminal_dir = _get("MT5_SOURCE_TERMINAL_DIR", DEFAULT_SOURCE_TERMINAL_DIR)
     raw_slots = _get("MT5_TRADE_SLOTS")
     if raw_slots:
         slots = [s.strip() for s in raw_slots.split(",") if s.strip()]
     else:
-        slots = [p for p in DEFAULT_TRADE_SLOTS if Path(p).is_file()] or DEFAULT_TRADE_SLOTS
+        slots = discover_existing_trade_slots(slots_base_dir) or [
+            p for p in DEFAULT_TRADE_SLOTS if Path(p).is_file()
+        ] or DEFAULT_TRADE_SLOTS
 
     pool_secret = _get("BRIDGE_SERVICE_TOKEN")
     port = int(_get("MT5_TRADE_POOL_PORT", "8790") or "8790")
     idle_s = int(_get("MT5_TRADE_IDLE_SECONDS", str(DEFAULT_IDLE_TIMEOUT_S)) or str(DEFAULT_IDLE_TIMEOUT_S))
+    auto_provision = _get("MT5_TRADE_AUTO_PROVISION", "true").lower() not in ("0", "false", "no")
+    max_dynamic = int(_get("MT5_TRADE_MAX_SLOTS", str(DEFAULT_MAX_DYNAMIC_SLOTS)) or str(DEFAULT_MAX_DYNAMIC_SLOTS))
 
-    manager = TradePoolManager(slot_paths=slots, idle_timeout_s=idle_s)
+    manager = TradePoolManager(
+        slot_paths=slots,
+        idle_timeout_s=idle_s,
+        auto_provision=auto_provision,
+        max_dynamic_slots=max_dynamic,
+        source_terminal_dir=source_terminal_dir,
+        slots_base_dir=slots_base_dir,
+    )
     atexit.register(manager.stop_all)
 
-    log.info("Starting MT5 Trade Pool Manager on 127.0.0.1:%d with %d slot(s)", port, len(slots))
+    # Wire 24/7 MT5 Phone / External CopyMirrorDaemon when Supabase credentials are available
+    copy_daemon = None
+    copy_enabled = _get("COPY_MIRROR_ENABLED", "true").lower() not in ("0", "false", "no")
+    sb_url = _get("SUPABASE_URL")
+    sb_key = _get("SUPABASE_SERVICE_ROLE_KEY")
+    enc_key = _get("INVESTOR_CRED_ENCRYPTION_KEY")
+    if copy_enabled and sb_url and sb_key:
+        from trading.copy_mirror import CopyMirrorDaemon, SupabaseCopyStore
+
+        poll_ms = int(_get("COPY_MIRROR_POLL_MS", "250") or "250")
+        refresh_s = float(_get("COPY_MIRROR_REFRESH_SECONDS", "5") or "5")
+        store = SupabaseCopyStore(supabase_url=sb_url, service_role_key=sb_key, encryption_key=enc_key)
+        copy_daemon = CopyMirrorDaemon(
+            manager,
+            store,
+            poll_interval_s=max(0.1, poll_ms / 1000.0),
+            route_refresh_s=refresh_s,
+        )
+        atexit.register(copy_daemon.stop)
+        log.info("CopyMirrorDaemon configured (poll=%dms, refresh=%.1fs)", poll_ms, refresh_s)
+    else:
+        log.warning("CopyMirrorDaemon disabled (missing SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY or COPY_MIRROR_ENABLED=false)")
+
+    log.info(
+        "Starting MT5 Trade Pool Manager on 127.0.0.1:%d with %d slot(s) (auto_provision=%s, max=%d)",
+        port,
+        len(slots),
+        auto_provision,
+        max_dynamic,
+    )
     import uvicorn
 
-    app = create_pool_app(manager, pool_secret=pool_secret)
+    app = create_pool_app(manager, pool_secret=pool_secret, copy_daemon=copy_daemon)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
 
 
