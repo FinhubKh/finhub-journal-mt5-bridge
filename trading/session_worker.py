@@ -767,6 +767,10 @@ class TradeWorkerEngine:
         orders = []
         for o in raw_orders:
             otype = int(_attr(o, "type", 0) or 0)
+            # Only expose true pending orders (2=buy_limit, 3=sell_limit, 4=buy_stop, 5=sell_stop).
+            # Skip transient in-flight market orders (0=buy, 1=sell) and close-by orders while executing.
+            if otype not in (2, 3, 4, 5):
+                continue
             orders.append(
                 {
                     "ticket": int(_attr(o, "ticket", 0) or 0),

@@ -33,6 +33,7 @@ import httpx
 log = logging.getLogger("mt5_copy_mirror")
 
 CENT_CURRENCIES = frozenset({"USC", "CENT", "USX", "EURC", "GBPC"})
+PENDING_ORDER_TYPES = frozenset({"buy_limit", "sell_limit", "buy_stop", "sell_stop"})
 SPEC_CACHE_TTL_S = 90.0
 HANDLED_OPEN_TTL_S = 180.0
 HANDLED_MUTATION_TTL_S = 12.0
@@ -904,7 +905,10 @@ class CopyMirrorDaemon:
             cur_ord: dict[int, dict[str, Any]] = {}
             for o in snap.get("orders") or []:
                 t = int(o.get("ticket") or 0)
-                if t > 0:
+                otype = str(o.get("order_type") or "").strip().lower()
+                # Ignore transient in-flight market orders (order_type="buy"/"sell" or price_open<=0);
+                # they will appear in cur_pos ~100ms later once the broker fills them.
+                if t > 0 and otype in PENDING_ORDER_TYPES and _num(o.get("price_open")) > 0:
                     cur_ord[t] = dict(o)
 
             master_account_info = dict(snap.get("account") or master_sess.account_info or {})
@@ -937,8 +941,11 @@ class CopyMirrorDaemon:
                 if ticket in prev_pos:
                     continue
                 if ticket in prev_ord:
-                    # Pending order triggered into a position — already mirrored at pending creation!
-                    continue
+                    # Pending order triggered into a position: only skip if we already mirrored it on creation
+                    with self._lock:
+                        already_linked = bool(self._open_links.get((uid, master_id, ticket)))
+                    if already_linked:
+                        continue
                 self._handle_new_position(uid, master_id, master_account_info, ticket, pos, routes)
 
             # 2) Position SL/TP edits & partial closes
@@ -1210,6 +1217,9 @@ class CopyMirrorDaemon:
         order: dict[str, Any],
         routes: list[dict[str, Any]],
     ) -> None:
+        raw_otype = str(order.get("order_type") or "").strip().lower()
+        if raw_otype not in PENDING_ORDER_TYPES or _num(order.get("price_open")) <= 0:
+            return
         key = (uid, master_id, master_ticket)
         now = time.monotonic()
         with self._lock:
@@ -1243,13 +1253,14 @@ class CopyMirrorDaemon:
                 copier_spec=spec,
             )
             if vol_res["skipped"]:
+                log.warning("Copy pending skipped (%s -> %s, %s): %s", master_id, copier_id, symbol, vol_res["reason"])
                 return
 
             cid = f"cm-pnd-{route['id']}-{master_ticket}"
             payload = build_copier_order_payload(
                 symbol=symbol,
                 side=str(order.get("side") or "buy"),
-                order_type=str(order.get("order_type") or "buy_limit"),
+                order_type=raw_otype,
                 volume=vol_res["volume"],
                 rule=route,
                 price=order.get("price_open"),
@@ -1268,6 +1279,28 @@ class CopyMirrorDaemon:
             )
             ok = status == 200 and bool(res.get("ok"))
             copier_ticket = int(res.get("mt5_ticket") or 0)
+            self.store.record_execution_audit(
+                {
+                    "user_id": uid,
+                    "terminal_account_id": copier_id,
+                    "client_order_id": cid,
+                    "action": "place_order",
+                    "symbol": symbol,
+                    "broker_symbol": res.get("broker_symbol"),
+                    "side": payload["side"],
+                    "order_type": payload["order_type"],
+                    "volume": res.get("volume") or payload["volume"],
+                    "requested_price": res.get("requested_price") or payload.get("price"),
+                    "filled_price": res.get("filled_price"),
+                    "sl": res.get("sl"),
+                    "tp": res.get("tp"),
+                    "mt5_ticket": copier_ticket or None,
+                    "mt5_retcode": res.get("mt5_retcode"),
+                    "status": "placed" if ok else "rejected",
+                    "error": res.get("error"),
+                    "setup_tag": "copy:mt5_external",
+                }
+            )
             if ok and copier_ticket > 0:
                 link_row = {
                     "user_id": uid,
@@ -1286,6 +1319,16 @@ class CopyMirrorDaemon:
                 saved = self.store.insert_copy_link(link_row)
                 with self._lock:
                     self._open_links.setdefault(key, []).append(saved or link_row)
+                log.info(
+                    "Copied external pending #%s (%s %s %s lots @ %s) -> copier %s #%s",
+                    master_ticket,
+                    symbol,
+                    payload["order_type"],
+                    payload["volume"],
+                    payload.get("price"),
+                    copier_id,
+                    copier_ticket,
+                )
                 self._append_event(
                     uid,
                     {
@@ -1299,6 +1342,29 @@ class CopyMirrorDaemon:
                         "side": payload["side"],
                         "volume": payload["volume"],
                         "detail": f"{payload['order_type']} #{copier_ticket}",
+                    },
+                )
+            else:
+                log.warning(
+                    "Copy pending failed #%s (%s %s) -> copier %s: %s",
+                    master_ticket,
+                    symbol,
+                    payload["order_type"],
+                    copier_id,
+                    res.get("error") or f"HTTP {status}",
+                )
+                self._append_event(
+                    uid,
+                    {
+                        "action": "pending",
+                        "status": "error",
+                        "master_account_id": master_id,
+                        "copier_account_id": copier_id,
+                        "master_ticket": master_ticket,
+                        "symbol": symbol,
+                        "side": payload["side"],
+                        "volume": payload["volume"],
+                        "detail": str(res.get("error") or f"HTTP {status}"),
                     },
                 )
 

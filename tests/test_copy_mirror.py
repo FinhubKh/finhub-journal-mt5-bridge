@@ -818,3 +818,73 @@ def test_daemon_refreshes_stale_spec_quote_before_slippage_guard():
     assert len(cluster.accounts[201]["positions"]) == 1
     assert cluster.accounts[201]["positions"][0]["side"] == "sell"
     assert cluster.accounts[201]["positions"][0]["volume"] == 0.05
+
+
+def test_inflight_mt5_market_order_in_orders_get_still_copies_on_fill():
+    """Reproduce real-world MT5 mobile race: a market BUY/SELL briefly appears in mt5.orders_get()
+    with order_type='buy'/'sell' before filling into mt5.positions_get() with the same ticket.
+    The daemon must ignore the transient order and copy the filled market position cleanly."""
+    cluster = FakeBrokerCluster()
+    cluster.register(100)
+    cluster.register(201)
+    cluster.accounts[201]["specs"]["XAUUSDm"] = {
+        "requested_symbol": "XAUUSDm",
+        "broker_symbol": "XAUUSDm",
+        "digits": 3,
+        "point": 0.001,
+        "volume_min": 0.01,
+        "volume_max": 100.0,
+        "volume_step": 0.01,
+        "bid": 4488.000,
+        "ask": 4488.150,
+    }
+    store = InMemoryCopyStore(
+        routes=[
+            {
+                "id": "r1",
+                "user_id": "u1",
+                "master_account_id": "m1",
+                "copier_account_id": "c1",
+                "enabled": True,
+                "lot_mode": "multiplier",
+                "multiplier": 1.0,
+                "fixed_lot": 0.01,
+                "max_lot": 5.0,
+                "copy_sl_tp": True,
+                "invert_side": False,
+                "max_slippage_pips": 5.0,
+                "skip_below_min": False,
+            }
+        ],
+        accounts={
+            "m1": {"id": "m1", "user_id": "u1", "label": "M", "login": "100", "server": "Exness", "has_saved_credentials": True},
+            "c1": {"id": "c1", "user_id": "u1", "label": "C", "login": "201", "server": "Exness", "has_saved_credentials": True},
+        },
+        credentials={"m1": "pw", "c1": "pw"},
+    )
+    pool = TradePoolManager(
+        slot_paths=["slot1", "slot2"],
+        spawn_worker_fn=cluster.spawn_worker,
+        forward_fn=cluster.forward,
+    )
+    daemon = CopyMirrorDaemon(pool, store)
+    daemon.sync_routes_and_sessions()
+    daemon.poll_once()  # arm baseline
+
+    # Tick 1: in-flight market order briefly visible in orders_get() with order_type='buy'
+    cluster.accounts[100]["orders"].append(
+        {"ticket": 9901, "symbol": "XAUUSDm", "side": "buy", "order_type": "buy", "volume": 0.05, "price_open": 4488.150, "sl": 0.0, "tp": 0.0}
+    )
+    daemon.poll_once()
+    assert len(cluster.accounts[201]["orders"]) == 0
+    assert len(cluster.accounts[201]["positions"]) == 0
+
+    # Tick 2 (250ms later): broker fills #9901 -> moves from orders to positions with SAME ticket #9901
+    cluster.accounts[100]["orders"].clear()
+    cluster.accounts[100]["positions"].append(
+        {"ticket": 9901, "symbol": "XAUUSDm", "side": "buy", "volume": 0.05, "price_open": 4488.150, "sl": 0.0, "tp": 0.0}
+    )
+    daemon.poll_once()
+    assert len(cluster.accounts[201]["positions"]) == 1
+    assert cluster.accounts[201]["positions"][0]["side"] == "buy"
+    assert cluster.accounts[201]["positions"][0]["volume"] == 0.05
